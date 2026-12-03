@@ -11,7 +11,7 @@ graphics; the plain `.png` sheets are the same patterns drawn without them (`har
 | Levels | Folder | File | Moves / turns | Time | What it does |
 |---|---|---|---|---|---|
 | 5–20 | [`L5-20/`](L5-20/) | `L5-20_keep70_115.json` | 115 / 78 | 2971 frames (~50 s) | eats both fruits; leaves the corner pockets to eat by hand |
-| 21+ | [`L21+/`](L21+/) | `L21_safe141.json` | 141 / 104 | 3727 frames (~61 s) | full clear, both keys; an ending that dodges blue wherever it is |
+| 21+ | [`L21+/`](L21+/) | `L21_nou119.json` | 119 / 86 | 3313 frames (~55 s) | full clear, both keys, no u-turns; survives turns pressed a frame late |
 
 ## Levels 5–20: leave the corners
 
@@ -26,22 +26,24 @@ pressed 1–4 frames past the point where Pac-Man would corner cleanly, alone an
 
 ## Levels 21+: two keys, full clear
 
-Video: [level 21](L21+/L21_safe141_level21.mp4).
+Video: [level 21](L21+/L21_nou119_level21.mp4).
 
-![Levels 21+ pattern](L21+/L21_safe141_screen.png)
+![Levels 21+ pattern](L21+/L21_nou119_screen.png)
 
-Levels 21–255 play the same, so this covers all of them. It is the 118-move route (`L21_full_118.json`, its first
-15 moves are the 5–20 route) up to move 110, then a 31-move ending: after move 113 (up the middle-left corridor
-to the top row) go right along the top, up into the top-right corner, back left along row 5, down the long
-corridor, along the bottom, out the right tunnel, up the left side, and eat the top-left dots last.
+Levels 21–255 play the same, so this covers all of them. 119 moves, 86 turns, no u-turns, about 55 s.
 
-Why: the 118's own ending (moves 111–118) is fine on time, but if earlier presses drift, blue's loop can meet you
-in the top left. `harness/drift_end.py` plays the 118 with every turn from move 80 to move 110 pressed 1–2 frames
-late with chance 0.3, then tries each ending. With the ending also pressed sloppily, the 141 survived 46/46 games,
-the 118's ending 33/46. It costs about 11 s. Drift spread over the first half of the route can still kill at moves
-37, 45–46 or 78; this only fixes the end.
+It was searched for to survive late presses: `search.py --history-sims` on 256 games in which each turn was
+pressed 1 frame late with chance 3–4% (`harness/drift_hist.py`), so every one of them had to survive, and the
+on-time game too. The chance was set from the 5–20 route: on levels 5–20 it clears nearly every game at 1–2% and
+starts to fail around 3% (`harness/late_cal.py`), so that is about how late a human plays.
 
-The 118 on its own, played on time: [video](L21+/L21_118_level21.mp4), [sheet](L21+/L21_118_screen.png),
-~50 s. For comparison, Don Goodrich's well-known level 21+ "9th key" pattern
-([StrategyWiki](https://strategywiki.org/wiki/Pac-Man/Walkthrough)) is 117 moves / 84 turns with one reverse and
-takes ~53 s; 131 single late presses kill it versus 31 for the 118 (`harness/goodrich_late.py`).
+Checked on 200 new games per row that the search never saw (`harness/mk_late_hist.py`, `harness/death_moves.py`),
+each turn pressed 1 frame late with the chance shown, against the previous 21+ route (118 moves, ~50 s):
+
+| Chance each turn is 1 frame late | 1% | 2% | 3% | 5% | 8% |
+|---|---|---|---|---|---|
+| this route, games cleared of 200 | 199 | 194 | 194 | 179 | 148 |
+| previous 118 | 155 | 124 | 98 | 54 | 23 |
+
+With 5% of turns late by 1 or 2 frames it clears 145 of 200 (the 118: 31). Its few deaths are mostly at moves 82
+and 90. It shares only its first 2 moves with the 118.

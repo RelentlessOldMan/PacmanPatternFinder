@@ -17,7 +17,7 @@ Patterns for playing by hand, with diagrams and videos for each:
 | Levels | Pattern | What it does |
 |---|---|---|
 | 5–20 | [`L5-20_keep70_115`](tolerant/README.md#levels-520-leave-the-corners) | both fruits; leaves the corner pockets to eat by hand; any one turn can be pressed 1–4 frames late |
-| 21+ | [`L21_safe141`](tolerant/README.md#levels-21-two-keys-full-clear) | full clear, both keys, with an ending that survives blue being out of place |
+| 21+ | [`L21_nou119`](tolerant/README.md#levels-21-two-keys-full-clear) | full clear, both keys, no u-turns; built to survive turns pressed a frame late |
 
 ## Perfect-game speedrun
 
