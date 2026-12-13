@@ -1,4 +1,4 @@
-> The tolerant patterns (5–20 and 21+) have moved to [`../tolerant/`](../tolerant/README.md). This folder is being reorganized into the perfect-game speedrun section.
+> The tolerant patterns (5–20, 17, 19–20 and 21+) have moved to [`../tolerant/`](../tolerant/README.md). This folder is being reorganized into the perfect-game speedrun section.
 
 # Patterns (2026-10-24)
 
@@ -12,7 +12,9 @@ position heading left. None of them reverses.
 | 3 | `L3_allghosts_147.json` | 147 / 107 | 4568 frames (~75 s) | full clear, both fruits, all 16 ghosts |
 | 4 | `L4_allghosts_171.json` | 171 / 130 | 5089 frames (~84 s) | full clear, both fruits, all 16 ghosts |
 | 5–20 | `L5-20_keep70_115.json` | 115 / 78 | 2971 frames (~50 s) | eats both fruits; leaves the corner pockets to eat by hand; its first 70 moves are the old 99 |
-| 21+ | `../tolerant/L21+/L21_nou119.json` | 119 / 86 | 3313 frames (~55 s) | full clear, both keys, no u-turns (see `../tolerant/`) |
+| 17 | `../tolerant/L17/L17_nou126.json` | 126 / 96 | 3209 frames (~53 s) | full clear, both keys; play it instead of 5–20 on 17 (see `../tolerant/`) |
+| 19–20 | `../tolerant/L19-20/L19-20_nou111.json` | 111 / 92 | 2935 frames (~49 s) | full clear, both keys; play it instead of 5–20 on 19 and 20 (see `../tolerant/`) |
+| 21+ | `../tolerant/L21+/L21_nou120.json` | 120 / 88 | 3278 frames (~55 s) | full clear, both keys, no u-turns (see `../tolerant/`) |
 
 Pattern sheets: `L<N>_allghosts_<moves>_screen.png`, `L5-20_115_screen.png` (plain
 drawn versions without `_screen`). Videos: `../videos/`.
@@ -26,7 +28,7 @@ JSON files list them (`single_killers`) and the moves they kill at.
   A single late press that kills or loses a ghost: L1 73 (weakest moves 48–52, 75–76, 92, 114–115),
   L2 69 (moves 51, 64, 93, 126), L3 103 (moves 43–44, 56, 60, 71, 93, 118, 142), L4 68 (moves 38, 56, 99,
   109, 151–153, 163). The four sets of four ghosts leave almost no slack.
-- 21+: see `../tolerant/README.md` for how the 119 was tested late.
+- 17, 19–20, 21+: see `../tolerant/README.md` for how they were tested late.
 
 Levels 21–255 play identically, so the 21+ route covers all of them.
 
