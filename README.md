@@ -5,7 +5,7 @@ turn. There are two kinds, each on its own page:
 
 - **[Tolerant patterns](tolerant/README.md)**: routes for playing by hand on real or emulated machines that are
   not perfect (input lag, a mushy stick, presses a few frames late). Each one was checked by replaying it with its
-  turns pressed late. Levels 5–20 and 21+, with pattern diagrams and videos.
+  turns pressed late. Levels 5–20, 17, 19–20 and 21+, with pattern diagrams and videos.
 - **[Perfect-game speedrun](#perfect-game-speedrun)**: frame-exact routes for the fastest perfect-score game:
   every dot, fruit and ghost on every level, measured level by level against David Race (THE GOAT)'s 2013 record.
   Not meant to be played by hand.
@@ -17,7 +17,9 @@ Patterns for playing by hand, with diagrams and videos for each:
 | Levels | Pattern | What it does |
 |---|---|---|
 | 5–20 | [`L5-20_keep70_115`](tolerant/README.md#levels-520-leave-the-corners) | both fruits; leaves the corner pockets to eat by hand; any one turn can be pressed 1–4 frames late |
-| 21+ | [`L21_nou119`](tolerant/README.md#levels-21-two-keys-full-clear) | full clear, both keys, no u-turns; built to survive turns pressed a frame late |
+| 17 | [`L17_nou126`](tolerant/README.md#level-17-full-clear) | full clear, both keys; play this instead of 5–20 on 17 |
+| 19–20 | [`L19-20_nou111`](tolerant/README.md#levels-1920-full-clear) | full clear, both keys; play this instead of 5–20 on 19 and 20 |
+| 21+ | [`L21_nou120`](tolerant/README.md#levels-21-two-keys-full-clear) | full clear, both keys, no u-turns; built to survive turns pressed a frame late |
 
 ## Perfect-game speedrun
 
