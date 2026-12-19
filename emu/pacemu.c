@@ -47,6 +47,7 @@ typedef struct {
   uint8_t *rp[256], *wp[256], **wt; /* wt: the write table in use (wnone while logging writes) */
   uint8_t *wnone[256];
   uint8_t bf[256], sink[256];
+  int16_t *trace; int32_t trace_n, trace_cap; /* pm_trace: per seg frame TRACEW int16s (see seg_after) */
 } pm;
 
 /* debugging: log writes to one address */
@@ -190,6 +191,9 @@ EXPORT pm *pm_new(const uint8_t *rom16k, int32_t vbl_offset) {
 }
 
 EXPORT void pm_free(pm *m) { free(m); }
+
+/* DIP switch bank 1 (0xC9 = MAME defaults; 0xCD = 5 lives, the perfect-score setting) */
+EXPORT void pm_set_dsw(pm *m, int dsw1) { m->s.dsw1 = (uint8_t)dsw1; }
 
 EXPORT void pm_set_inputs(pm *m, int in0, int in1) {
   m->s.in0 = (uint8_t)in0;

@@ -1,0 +1,7 @@
+dist/
+build/
+release/
+work/
+pacman.zip
+pac21search.zip
+FOUND.txt

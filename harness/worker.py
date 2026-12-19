@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MAME = Path(os.environ.get("MAME_EXE", ROOT / "mame-0.289" / "mame.exe"))
 # our patched build with memory savestate slots (mame-patches/); search.py uses it unless --no-ram
 MAME_MEM = ROOT / "mame-0.289-mem" / "mame.exe"
-STATE_DIR = ROOT / "state"
+STATE_DIR = Path(os.environ.get("PACMAN_STATE_DIR") or ROOT / "state")  # PACMAN_STATE_DIR: elsewhere (pacsearch)
 
 
 def below_normal():
@@ -22,6 +22,21 @@ def below_normal():
         k.SetPriorityClass(k.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
 
 
+CMD_TIME = {}  # PACMAN_CMDPROF=1: command word -> [calls, seconds]
+
+
+def _timed(fn):
+    import time
+
+    def cmd(s):
+        t = time.perf_counter()
+        r = fn(s)
+        c = CMD_TIME.setdefault(s.split(" ", 1)[0], [0, 0.0])
+        c[0] += 1; c[1] += time.perf_counter() - t
+        return r
+    return cmd
+
+
 class Worker:
     def __init__(self, mame=MAME, idle=False, script=None, extra=()):
         """idle: our patched MAME skips Pac-Man's idle loop (see mame-patches/); stock ignores it.
@@ -33,6 +48,8 @@ class Worker:
             below_normal()
             self.srv = Server(idle)
             self.cmd = self.srv.handle
+            if os.environ.get("PACMAN_CMDPROF"):
+                self.cmd = _timed(self.srv.handle)
             self.p = None
             return
         if str(mame) == "emu-proc":  # the same in its own process, over a pipe

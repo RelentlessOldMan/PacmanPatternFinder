@@ -9,8 +9,10 @@ Every candidate move is run from each requested level's start state; a move surv
 it survives on all of them, which is how one route gets shared across a group of levels.
 """
 import re
+import sys
 import argparse
 import collections
+import copy
 import itertools
 import json
 import os
@@ -18,12 +20,16 @@ import pickle
 import queue
 import random
 import threading
+import zlib
+import health
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
 import maze
+import pillprobe
 from worker import MAME, MAME_MEM, Worker, STATE_DIR
+import worker as _worker
 
 
 @dataclass
@@ -41,6 +47,7 @@ class Cand:
     after: int = -1  # moves played since the goal was reached (-1: not yet)
     ghosts: int = 0  # ghosts eaten, summing each move's lowest over the sims
     parent: "Cand" = field(default=None, repr=False, compare=False)  # --booey: redoes the parent's last move
+    dropped: int = 0  # --drop-sims: jitter/history sims that died (or met a ghost) and were let go
 
 
 # Savestates live in the RAM of the worker that made them (our patched MAME, mame-patches/) unless
@@ -50,7 +57,7 @@ class Cand:
 RAM = False
 OWNER = {}
 FILED = set()
-SHARED = {}  # state name -> its memory slot's bytes
+SHARED = {}  # state name -> its memory slot's bytes, zlib-packed (~4.7x smaller: 8 beam snapshots fit in RAM)
 RAM_CAP = 200000  # --ram-cap: past this many memory states, new states go to files (~8 KB each)
 
 
@@ -61,7 +68,7 @@ def load_state(w, name, held):
         raise RuntimeError(f"state {name} is only in worker {OWNER[name]}'s memory, not {w.idx}'s")
     if name in SHARED:
         if getattr(w, "shared", None) != name:  # slot "_sh" holds the last shared state it was given
-            r = w.cmd(f"mset _sh {SHARED[name].hex()}")
+            r = w.cmd(f"mset _sh {zlib.decompress(SHARED[name]).hex()}")
             if r != "ok":
                 raise RuntimeError(r)
             w.shared = name
@@ -98,7 +105,7 @@ def write_out(w, names):
             r = w.cmd(f"mget {n}")
             if not r.startswith("ok "):
                 raise RuntimeError(r)
-            SHARED[n] = bytes.fromhex(r[3:])
+            SHARED[n] = zlib.compress(bytes.fromhex(r[3:]), 6)
             FILED.add(n)
     COPY_SECONDS[0] += time.perf_counter() - t
 
@@ -137,6 +144,7 @@ class Pool:
         self.closed = False
         self.moved = 0
         self.busy = [0.0] * n  # seconds each worker spent running jobs
+        self.done = 0  # jobs finished
         self.threads = [threading.Thread(target=self._loop, args=(w,), daemon=True) for w in self.workers]
         for t in self.threads:
             t.start()
@@ -172,6 +180,7 @@ class Pool:
                 except BaseException as e:
                     fut.set_exception(e)
                 self.busy[i] += time.perf_counter() - t
+                self.done += 1
 
     def close(self):
         with self.cv:
@@ -225,6 +234,7 @@ def free_ram(pool, keep):
         f.result()
 
 
+DEPTH = [0]  # the move the search is on, for the HEALTH lines
 _ids = itertools.count()
 _id_lock = threading.Lock()
 
@@ -240,15 +250,25 @@ def new_name():
 
 def parse_seg(r):
     st, fr, mc, mr, mind, dots, tc, tr, win, fruits, lead, gone, *g = r.split()
-    ghosts, gmiss = map(int, g or (0, 0))
+    g = list(map(int, g))  # ghosts eaten, gmiss, sq (the tightest two-ghost squeeze, emu only; 999 = none),
+    # bd (the closest blue ghost at the end, px), mindh (mind over ghosts not blue), bf (the farthest blue ghost); emu only
+    ghosts, gmiss, sq, bd, mindh, bf, spread = (g + [0, 0, 999, 999, int(mind), 0, 999][len(g):])[:7]
     if ALL_GHOSTS and gmiss and st in ("ok", "clear"):
         st = "ghostmiss"  # --all-ghosts: an energizer ran out before all 4 ghosts were eaten
     return dict(st=st, ghosts=ghosts, fr=int(fr), node=(int(mc), int(mr)), mind=int(mind), dots=int(dots),
-                tile=(int(tc), int(tr)), win=int(win), fruits=int(fruits), lead=int(lead), gone=int(gone))
+                tile=(int(tc), int(tr)), win=int(win), fruits=int(fruits), lead=int(lead), gone=int(gone), sq=sq,
+                bd=bd, mindh=mindh, bf=bf, spread=spread)
 
 
 BADLOADS = []
 ALL_GHOSTS = False  # --all-ghosts
+BUNCH_COST = 0  # --bunch-cost: score per tile to the farthest ghost at a move's end (energizers left, not blue)
+BUNCH_ALWAYS = False  # --bunch-always: --bunch-cost also once the energizers are gone
+BUNCH_FROM = 0  # --bunch-from: only from this frame (1 s levels: once the ghosts chase for good)
+GHOST_PULL = 0  # --ghost-pull: score per tile to the closest blue ghost at a move's end
+PILL_PROBE = 0  # --pill-probe: energizers within this many tiles are test-eaten at each move's end (emu only)
+PROBE_COST = 0.0  # --probe-cost: score per tile the best probed energizer's ghost tour runs past its blue time
+BLUE_BOUND = False  # --blue-bound: drop a move that ends with blue ghosts that can't all be reached in time
 
 
 def base(sim):
@@ -270,6 +290,26 @@ def jitter_lag(sim, depth, corner):
     return random.Random(seed * 7919 + depth).randint(0, JITTER_CORNER if corner else JITTER)
 
 
+RAMP_CAP = 45  # --ramp-sims: most frames one corner press may be late
+RAMP_FREE = 4  # about how many frames of a late corner press cost nothing (Pac-Man may turn up to 4 px early)
+
+
+def ramp_tag(sim):
+    """A ramp sim "name~r<rate>_<cushion>_<behind>_<li>" (--ramp-sims): a player who keeps falling behind, to be
+    cushion + rate * move frames late at every move; behind = frames it is behind the on-time game of level index li
+    (measured, not the sum of its late presses: the first frames of a late corner press cost nothing)."""
+    rate, cush, behind, li = sim.split("~")[1][1:].split("_")
+    return float(rate), float(cush), int(behind), int(li)
+
+
+def ramp_lag(sim, depth, corner):
+    """A ramp sim catches up on its lateness at corner turns, where a late press only makes Pac-Man wait at
+    the wall (at a junction it would miss the turn)."""
+    rate, cush, behind, _ = ramp_tag(sim)
+    need = round(cush + rate * (depth + 1) - behind)
+    return max(0, min(RAMP_CAP, need + RAMP_FREE)) if corner and need > 0 else 0
+
+
 def stepped_lag(lag):
     """Saving the state at the end of a move costs one emulated frame, so a sim that is reloaded for
     every move starts each move one frame later than straight-through play (validate.py, a human).
@@ -277,7 +317,7 @@ def stepped_lag(lag):
     return max(0, lag - 1)
 
 
-def run_child(w, sims, held, opt, minwin, route=(), expect=None, corner=False):
+def run_child(w, sims, held, opt, minwin, route=(), expect=None, corner=False, pills=()):
     """Run one move on every sim; stop at the first failure.
 
     Returns (status, sims, results); on failure (status, index of the failing sim, None). The
@@ -296,9 +336,13 @@ def run_child(w, sims, held, opt, minwin, route=(), expect=None, corner=False):
     out, res, spawned = [], [], []
 
     def fail(st, i):  # free the states this move saved
+        if GHOST_PATHS:
+            w.cmd("trace check 0")  # (turns tracing off)
         if out or spawned:
             forget(w, out + spawned)
         return st, i, None
+    if GHOST_PATHS:
+        w.cmd("trace on")
     for i, sim in enumerate(sims):
         late = sim.endswith("*")
         jit = "~" in sim
@@ -308,14 +352,29 @@ def run_child(w, sims, held, opt, minwin, route=(), expect=None, corner=False):
             BADLOADS.append((sim, "".join(route), expect, got, load_state(w, name0, held)))
             return fail("badload", i)
         lag = 0
+        ramp = jit and sim.split("~")[1].startswith("r")
         if opt != held:
-            lag = minwin if late else jitter_lag(sim, len(route), corner) if jit else 0
+            lag = (minwin if late else ramp_lag(sim, len(route), corner) if ramp
+                   else jitter_lag(sim, len(route), corner) if jit else 0)
+            if jit and sim.split("~")[1] in HIST_HV and not (held in "LR" and opt[0] in "UD"):
+                lag = 0
         if len(opt) > 1:  # --booey's "R4": R pressed 4 frames late (run_booey)
             r = parse_seg(w.cmd(f"seg {opt[0]} 4 {opt[1:]}"))
         elif LATE_REL and lag:  # k frames after the last press that still corners cleanly
             r = parse_seg(w.cmd(f"seg {opt} 4 {lag}"))
         else:
             r = parse_seg(w.cmd(f"seg {opt} E {stepped_lag(lag)}"))
+        ck = HIST_CLOCK.get(sim.split("~")[1]) if jit else None
+        if ck and r["st"] == "ok" and len(route) + 1 == ck[0]:
+            c = int.from_bytes(bytes.fromhex(w.cmd("mem 4DC2 2").split()[1]), "little") + ck[1]
+            w.cmd(f"poke 4DC2 {c.to_bytes(2, 'little').hex()}")
+        if ramp and r["st"] in ("ok", "clear") and r["mind"] < RAMP_MIN_GHOST:
+            return fail("ramp", i)  # --ramp-sims are never let go: the margin is a hard rule
+        if jit and not ramp and DROP_SIMS and (r["st"] not in ("ok", "clear")
+                                  or (len(route) + 1 > MIN_GHOST_FROM and r["mind"] < MIN_GHOST)):
+            continue  # --drop-sims: let this sloppy game go (make_child counts it)
+        if SQUEEZE and r["st"] in ("ok", "clear") and len(route) + 1 > SQUEEZE_FROM and r["sq"] < SQUEEZE:
+            return fail("squeeze", i)  # --squeeze: two ghosts closing in from opposite sides
         if r["st"] not in ("ok", "clear"):
             if r["st"] == "stuck":
                 print(f"STUCK route={''.join(route)}+{opt} {r}", flush=True)
@@ -325,9 +384,22 @@ def run_child(w, sims, held, opt, minwin, route=(), expect=None, corner=False):
         corner = len(maze.exits(*r["node"])) == 2
         if not late and not jit and opt != held and r["win"] < (CORNER_MINWIN if corner else minwin):
             return fail("shortwin", i)
+        if BLUE_BOUND and not late and not jit and r["st"] == "ok" and r["bd"] < 999:
+            b = w.cmd("pblue")  # --blue-bound: these blue ghosts can't all be caught in the blue time left
+            if b.startswith("ok ") and pillprobe.doomed(json.loads(b[3:])):
+                return fail("bluebound", i)
         name = new_name()
         save_state(w, name)
-        out.append(name + ("*" if late else "") + (sim[sim.index("~"):] if jit else ""))
+        if PILL_PROBE and i == 0 and pills and r["st"] == "ok" and r["bd"] >= 999:
+            b = w.cmd(f"pprobe {opt[0]} {PILL_PROBE} " + " ".join(f"{pc},{pr}" for pc, pr in pills))
+            if b.startswith("ok "):
+                r = dict(r, probe=json.loads(b[3:]))
+        if ramp:  # the on-time sims come first, one per level in level order, and are never dropped
+            rate, cush, behind, li = ramp_tag(sim)
+            tag = f"~r{rate:g}_{cush:g}_{behind + r['fr'] - res[li]['fr']}_{li}"
+        else:
+            tag = sim[sim.index("~"):] if jit else ""
+        out.append(name + ("*" if late else "") + tag)
         res.append(r)
         if not late and not jit and corner and opt != held and r["win"] < minwin and LATE_VARIANTS:
             load_state(w, name0, held)
@@ -338,6 +410,19 @@ def run_child(w, sims, held, opt, minwin, route=(), expect=None, corner=False):
             save_state(w, lname)
             spawned.append(lname + "*")
             res.append(rl)
+    if GHOST_PATHS:  # --ghost-paths: this move's press also 1..K frames late from each on-time game, then no ghost of
+        px, k, cw = GHOST_PATHS  # any case may come within px of Pac-Man of any case (emu_server cross_ghost)
+        if opt != held and len(route) + 1 > MIN_GHOST_FROM:
+            for sim in sims:
+                if not sim.endswith("*") and "~" not in sim:
+                    for lag in range(1, k + 1):
+                        load_state(w, base(sim), held); w.cmd(f"seg {opt} 4 {lag}")
+        d = int(w.cmd(f"trace check {cw}").split()[1])
+        if len(route) + 1 > MIN_GHOST_FROM and d < px:
+            forget(w, out + spawned)
+            return "ghostpath", 0, None
+        for r in res:
+            r["gpath"] = d
     return ("clear" if all(r["st"] == "clear" for r in res) else "ok"), out + spawned, res
 
 
@@ -351,20 +436,21 @@ def tokens(route):
     return re.findall(r"x\d*|[LRUD]\d*", route) if isinstance(route, str) else list(route)
 
 
-def rev_spots(tile, heading, eaten, any_dot=False):
+def rev_spots(tile, heading, eaten, any_dot=False, any_tile=0):
     """The turn-back moves from here: [(move, spot, tiles walked)]. "x" (rev_spot); with any_dot also
     "x<i>": turn back on path[i], any uneaten dot before the next node (the rest is left for later), and
     "x0" as the first move: turn right on the start tile (David Race's openings go right at once)."""
     out = []
-    if any_dot and not eaten and tile == START and heading == "L":
-        out.append(("x0", tile, [tile]))
+    if any_dot and ((not eaten and tile == START and heading == "L") or (eaten and any_tile >= 99)):
+        out.append(("x0", tile, [tile]))  # (any_tile 99: a --prefix turning back where it stands, e.g. from a booeywalk)
     rv = rev_spot(tile, heading, eaten)
     if rv:
         out.append(("x",) + rv)
     if any_dot:
         node, path = maze.next_node(*tile, heading)
         for i, t in enumerate(path):
-            if i and t != node and t in maze.DOTS and t not in eaten and not (rv and t == rv[0]):
+            if i and t != node and not (rv and t == rv[0]) and (
+                    (t in maze.DOTS and t not in eaten) or i <= any_tile):  # any_tile: --pill-hunt's empty corridors
                 out.append((f"x{i}", t, path[:i + 1]))
     return out
 
@@ -379,9 +465,9 @@ def rev_spot(tile, heading, eaten):
     return path[left[-1]], path[:left[-1] + 1]
 
 
-def run_rev(w, sims, held, spot, expect=None):
+def run_rev(w, sims, held, spot, expect=None, depth=None):
     """An "x" move on every sim: keep going to `spot`, then push the opposite way (server "reverse").
-    Returns like run_child; the result has no ghost counts."""
+    Returns like run_child; ghosts / ghostmiss as seg (emu_server's reverse; MAME's server.lua reports none)."""
     out, res = [], []
     for i, sim in enumerate(sims):
         got = load_state(w, base(sim), held)
@@ -390,17 +476,27 @@ def run_rev(w, sims, held, spot, expect=None):
             forget(w, out)
             return "badload", i, None
         f0 = int(w.cmd("peek").split()[1][2:])
-        p = w.cmd(f"reverse {maze.REV[held]} {spot[0]} {spot[1]}").split()
+        lag = 0  # a late game pushes the reverse late too (its lag at this move, as run_child; depth None: on time)
+        if depth is not None and "~" in sim and not sim.split("~")[1].startswith("r"):
+            lag = jitter_lag(sim, depth, False)
+        p = w.cmd(f"reverse {maze.REV[held]} {spot[0]} {spot[1]}" + (f" {lag}" if lag else "")).split()
         if p[0] != "ok":
             forget(w, out)
             return p[0], i, None
         tc, tr = map(int, p[2][5:].split(","))
         dots, mind, fruits, gone = int(p[3][5:]), int(p[4][5:]), int(p[5][7:]), int(p[6][5:])
-        res.append(dict(st="clear" if dots >= 244 else "ok", ghosts=0, fr=int(p[1][2:]) - f0, node=spot, mind=mind,
-                        dots=dots, tile=(tc, tr), win=99, fruits=fruits, lead=0, gone=gone))
+        ghosts, gmiss = (int(p[7][7:]), int(p[8][6:])) if len(p) > 8 else (0, 0)
+        bd, mindh = (int(p[9][3:]), int(p[10][6:])) if len(p) > 10 else (999, mind)
+        bf = int(p[11][3:]) if len(p) > 11 else 0
+        if ALL_GHOSTS and gmiss:
+            forget(w, out)
+            return "ghostmiss", i, None
+        res.append(dict(st="clear" if dots >= 244 else "ok", ghosts=ghosts, fr=int(p[1][2:]) - f0, node=spot, mind=mind,
+                        dots=dots, tile=(tc, tr), win=99, fruits=fruits, lead=0, gone=gone, bd=bd, mindh=mindh, bf=bf))
         name = new_name()
         save_state(w, name)
-        out.append(name)
+        # keep the sim's late flag and ~tag, as run_child does (without them a late sim plays on time after a reverse)
+        out.append(name + ("*" if sim.split("~")[0].endswith("*") else "") + (sim[sim.index("~"):] if "~" in sim else ""))
         if res[-1]["st"] == "ok":  # the tile as the next move's load sees it (its frame can cross a tile edge)
             g = load_state(w, name, maze.REV[held]).split()
             res[-1]["tile"] = (int(g[1]), int(g[2]))
@@ -496,6 +592,8 @@ def run_child_branch(w, sims, held, opt, minwin, route=(), expect=None):
             else:
                 name, h = None, None
                 r = parse_seg(w.cmd(f"seg {opt} 4 {k}" if k else f"seg {opt} E 0"))
+            if SQUEEZE and r["st"] in ("ok", "clear") and len(route) + 1 > SQUEEZE_FROM and r["sq"] < SQUEEZE:
+                return fail("squeeze", i)
             if r["st"] not in ("ok", "clear"):
                 return fail(r["st"], i)
             r["fruits"] += fr  # running total for this sim
@@ -545,10 +643,19 @@ GAP_COST = 0  # --gap-cost: score penalty per empty tile needed to walk between 
 CORNER_MINWIN = 8
 LATE_VARIANTS = True
 TURN_COST = 0.0
+EMPTY_COST = 0.0  # --empty-cost
 JITTER, JITTER_CORNER = 8, 10
 HISTORIES = {}  # "h<level>_<j>" -> per-move lateness, from exhaust.py --dump
+GHOST_PATHS = None  # --ghost-paths: (px, late frames, clock window)
+HIST_HV = set()  # history tags whose lateness only hits Left/Right -> Up/Down turns (an 8-way stick on the diagonal)
+HIST_CLOCK = {}  # "h<level>_<j>" -> (move, n): after that move, move the ghosts' scatter/chase clock (0x4DC2) n frames
+# (n<0: their turnarounds come later; the work machine's ghosts, 2026-12-18). Hist entries {"late": [...], "clock": [m, n]}
 BRANCH, BRANCH_CAP = 0, 0
 LATE_BUDGET = 10**9  # --late-budget: late presses per level that --branch follows exactly
+DROP_SIMS, DROP_COST = 0, 300.0  # --drop-sims, --drop-cost
+RAMP_MIN_GHOST = 8  # --ramp-min-ghost
+SQUEEZE, SQUEEZE_FROM = 0, 0  # --squeeze, --squeeze-from (emu/seg.h squeeze(); needs a pacemu.dll with that field)
+MIN_GHOST, MIN_GHOST_FROM = 0, 0  # --min-ghost, --min-ghost-from (run_child drops sims by them with --drop-sims)
 LATE_REL = False  # --late-rel: jitter/fixed sims count lateness from the turn, not the previous junction
 GOAL = maze.DOTS  # --leave-pockets: every dot but the energizer pockets, which are never entered
 AVOID = frozenset()
@@ -582,6 +689,7 @@ GUIDE = []  # --guide: the dots in the order a guide walk (floor.py, ghost-free)
 GUIDE_SETS = []  # GUIDE_SETS[n]: its first n dots
 GUIDE_COST = 0.0  # --guide-cost: per eaten dot outside the guide's first len(eaten) + GUIDE_SLACK
 GUIDE_SLACK = 0  # --guide-slack
+GUIDE_UNTIL = 0  # --guide-until: follow the guide only for this many dots (0: all)
 
 
 def load_guide(spec):
@@ -599,7 +707,7 @@ def load_guide(spec):
 
 def score(c):
     left = GOAL - c.eaten
-    if GUIDE:
+    if GUIDE and not (GUIDE_UNTIL and len(c.eaten) >= GUIDE_UNTIL):
         # --guide: head for the guide's next dot, and pay for every dot eaten out of its order
         nxt = next((t for t in GUIDE if t not in c.eaten), None)
         near = maze.bfs_dist(c.tile, {nxt}) if nxt else 0
@@ -611,7 +719,8 @@ def score(c):
     pull = FRUIT_PULL * maze.bfs_dist(c.tile, {FRUIT_TILE}) if FRUIT_PULL and out else 0
     # each stranded pocket of dots costs a long trip back later (with a faster red ghost)
     return (len(c.eaten) * 10 - c.frames * FRAME_COST - near * 6 - c.risk * 2 + c.fruits * 400
-            + c.ghosts * 300 * ALL_GHOSTS - pull - off - maze.clusters(left) * CLUSTER_COST - n_turns(c) * TURN_COST - (maze.gaps(left) * GAP_COST if GAP_COST else 0))
+            + c.ghosts * 300 * ALL_GHOSTS - pull - (GHOST_PULL * getattr(c, "bd", 999) / 8 if getattr(c, "bd", 999) < 999 else 0) - (BUNCH_COST * min(getattr(c, "spread", 0), 240) / 8
+                if BUNCH_COST and c.frames >= BUNCH_FROM and (BUNCH_ALWAYS or maze.ENERGIZERS - c.eaten) and getattr(c, "bd", 999) >= 999 else 0) - off - (PROBE_COST * c.pshort / 8 if PROBE_COST and getattr(c, "pshort", None) is not None else 0) - maze.clusters(left) * CLUSTER_COST - n_turns(c) * TURN_COST - sum(sg.get("empty", 0) for sg in c.segs) * EMPTY_COST - (maze.gaps(left) * GAP_COST if GAP_COST else 0))
 
 
 def n_turns(c):
@@ -626,6 +735,25 @@ def solution_cost(c):
 FRAME_COST = 0.25  # --frame-cost
 SCORE_NOISE, SEED = 0.0, 1  # --score-noise, --seed
 SUBDIR = "pacman"  # where this run's workers keep savestate files under STATE_DIR (emu: "emu")
+
+
+def clean_orphans(sub):
+    """Delete savestate files left by runs that are no longer running (killed searches never clean up after
+    themselves; a million leftovers made later runs hang)."""
+    import csv, subprocess
+    alive = {int(r[1]) for r in csv.reader(subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
+                                                          text=True).stdout.splitlines()) if len(r) > 1} if os.name == "nt" else None
+    n = 0
+    with os.scandir(STATE_DIR / sub) as it:
+        for e in it:
+            m = re.match(r"r(\d+)(n|start)", e.name)
+            if m and alive is not None and int(m.group(1)) not in alive:
+                try:
+                    os.unlink(e.path); n += 1
+                except OSError:
+                    pass
+    if n:
+        print(f"clean_orphans: deleted {n} savestate files of dead runs", flush=True)
 
 
 def cleanup(keep, pattern="n*"):
@@ -643,9 +771,56 @@ def cleanup(keep, pattern="n*"):
                 pass
 
 
+START_AT = None  # --start-walk: (tile, heading, dots eaten, frames, fruits, ghosts) of the start state
+
+
+def start_walk(spec, levels):
+    """--start-walk WALK.json:K: play a booeywalk result (a walk + late presses, e.g. race_bw's on David Race's walk)
+    to the first frame on walk index K and start the search there; returns the saved state's name."""
+    global START_AT
+    import booeywalk as B
+    path, k = spec.rsplit(":", 1); k = int(k); W = json.load(open(path))
+    assert len(levels) == 1, "--start-walk: one level"
+    B.LEVEL = levels[0]; B.init(W["walk"])
+    seen, ix, g, last, fruit = set(), [0], [0], [None], [0, False]
+
+    class At(Exception):
+        pass
+
+    def hook(fr):
+        t = B.srv.tile(); seen.add(t)
+        while ix[0] + 1 < len(B.P) and B.P[ix[0] + 1] == t: ix[0] += 1
+        v = B.srv.score(); d = v - last[0] if last[0] is not None else 0; last[0] = v
+        if 200 <= d < 2000 and d - d % 200 in (200, 400, 800, 1600): g[0] += 1
+        up = B.srv.rd(0x4DD2) != 0
+        if fruit[1] and not up and d >= 100: fruit[0] += 1
+        fruit[1] = up
+        if ix[0] >= k: raise At(fr)
+    try:
+        st = B.play(W["late"], hook=hook)
+        sys.exit(f"--start-walk: walk index {k} not reached ({st})")
+    except At as e:
+        fr = e.args[0]
+    name = f"{RUN}startwalk_L{levels[0]}"
+    B.srv.handle(f"save {name}"); FILED.add(name)
+    eaten = frozenset(seen & maze.DOTS)
+    assert len(eaten) == B.srv.dots(), (len(eaten), B.srv.dots())
+    h = B.DIRS[k - 1]
+    START_AT = (B.P[k], h, eaten, fr, fruit[0], g[0])
+    print(f"start-walk {path} index {k}: {B.P[k]} heading {h}, frame {fr}, {len(eaten)} dots, {g[0]} ghosts, "
+          f"{fruit[0]} fruits", flush=True)
+    return name
+
+
 def make_starts(pool, levels):
     def mk(w, lv):
         w.cmd("newgame"); w.cmd(f"level {lv}"); w.cmd(f"save {RUN}start_L{lv}")
+        if os.environ.get("PACMAN_HOLD") == "R":  # R held through READY (David Race): start once Pac-Man heads right;
+            w.cmd(f"load {RUN}start_L{lv} R"); n = 2  # frames here don't count (add n to the RESULT frames)
+            while " dir=0 " not in w.cmd("peek"):
+                w.cmd("wait 1"); n += 1
+            w.cmd(f"save {RUN}start_L{lv}"); n += 1
+            return w.cmd("peek") + f" hold=R +{n}fr"
         return w.cmd("peek")
     for lv in levels:
         print("start", lv, pool.submit(mk, lv).result())
@@ -658,17 +833,27 @@ def make_child(c, path, opt, sims, res):
     ch = Cand(c.route + [opt], r0["tile"], maze.REV[c.heading] if opt[0] == "x" else opt[0],
               c.eaten | (frozenset(path) & maze.DOTS) | (frozenset([r0["tile"]]) & maze.DOTS),
               c.frames + max(r["fr"] for r in res) + 1,  # + the frame the move's state load runs
-              c.risk + max(0, 24 - min(r["mind"] for r in res)),
+              c.risk + max(0, 24 - min(r["mindh" if ALL_GHOSTS else "mind"] for r in res)),  # (blue ghosts aren't a risk)
               min(r["fruits"] for r in res) if BRANCH else c.fruits + min(r["fruits"] for r in res), sims,
               c.segs + [dict(node=r0["node"], dir=opt, turn=opt[0] != c.heading,
                              win=min(r["win"] for r in res), mind=min(r["mind"] for r in res),
                              frames=r0["fr"])])
+    ch.segs[-1]["empty"] = len(ch.eaten) == len(c.eaten)  # --empty-cost: a move that eats no dot
     ch.ghosts = c.ghosts + min(r["ghosts"] for r in res)
+    ch.spread = max(r.get("spread", 999) for r in res)  # the farthest ghost at the end: how bunched the four are
+    ch.bd = max(r.get("bd", 999) for r in res)  # the closest blue ghost at the end (the farthest over the sims)
+    ch.dropped = c.dropped + max(0, len(c.sims) - len(sims))
+    # dots left as this move eats the last energizer (None: it doesn't); see --last-pill-left
+    # --pill-gate: the farthest blue ghost at the end of a move that eats an energizer (0: it doesn't eat one)
+    ch.pill_far = max(r.get("bf", 0) for r in res) if (maze.ENERGIZERS & ch.eaten) - c.eaten else 0
+    ch.ate_pill = bool((maze.ENERGIZERS & ch.eaten) - c.eaten)
+    ch.pill_left = len(GOAL - ch.eaten) if (maze.ENERGIZERS - c.eaten) and not (maze.ENERGIZERS - ch.eaten) else None
     ch.parent = c if BOOEY else None
+    ch.pshort = pillprobe.shortfall(res[0]["probe"]) if "probe" in res[0] else None  # --pill-probe
     ch.after = c.after + 1 if c.after >= 0 else (0 if done(ch) else -1)
     # --score-noise: a fixed (per --seed and route) random nudge, so restarts explore
     noise = random.Random(f"{SEED} {''.join(ch.route)}").uniform(0, SCORE_NOISE) if SCORE_NOISE else 0
-    ch.score = score(ch) + noise + (100000 + 1000 * ch.after if ch.after >= 0 else 0)
+    ch.score = score(ch) - ch.dropped * DROP_COST + noise + (100000 + 1000 * ch.after if ch.after >= 0 else 0)
     return ch
 
 
@@ -721,6 +906,9 @@ def rollout(w, c, moves, minwin):
         if res is None:
             return None, (st, sims, len(GOAL - c.eaten))
         c = make_child(c, path, opt, sims, res)
+        if DROP_SIMS and c.dropped > DROP_SIMS:
+            forget(w, c.sims)
+            return None, ("dropped", None, len(GOAL - c.eaten))
         if st == "clear" or finished(c):
             return c, None
         if c.after >= 0:  # goal reached: any continuation that every sim survives will do
@@ -779,6 +967,131 @@ def endgame(pool, beam, args, rng):
     return sorted(sols, key=solution_cost), len(jobs), summary
 
 
+JOIN = {}  # --join: (tile, heading) -> [(move J, dots eaten before it, the route's moves from J on)]
+JOIN_ROUTE = []
+
+
+def load_join(spec, guide):
+    """--join FILE[:A-B]: rejoin a known route before any of its moves A..B (default all). With guide, also
+    follow its dot order (--guide-cost / --guide-slack), so the beam stays near routes that can rejoin."""
+    f, _, ab = spec.partition(":")
+    R = tokens(json.load(open(f))["route"])
+    a, b = map(int, ab.split("-")) if ab else (1, len(R))
+    JOIN_ROUTE[:] = R
+    tile, heading, eaten, order = (13, 23), "R" if os.environ.get("PACMAN_HOLD") == "R" else "L", frozenset(), []
+    for j, opt in enumerate(R, 1):
+        if a <= j <= b:
+            JOIN.setdefault((tile, heading), []).append((j, eaten, R[j - 1:]))
+        node, path = maze.next_node(*tile, heading)
+        tile, heading = maze.step(*node, opt), opt
+        for t in list(path) + [tile]:
+            if t in maze.DOTS and t not in eaten:
+                eaten |= {t}; order.append(t)
+    if guide:
+        GUIDE[:] = order
+        GUIDE_SETS[:] = [frozenset(order[:n]) for n in range(len(order) + 1)]
+
+
+def join(pool, beam, args, tried):
+    """--join: from each beam candidate standing where the known route stood before one of its moves J, with
+    at least the dots it had eaten by then, play the known route's moves from J on with all the sims."""
+    plans = []
+    for c in beam:
+        for j, ej, rest in JOIN.get((c.tile, c.heading), ()):
+            key = (tuple(c.route), j)
+            if key not in tried and ej <= c.eaten and c.route != JOIN_ROUTE[:j - 1]:
+                tried.add(key); plans.append((c, j, rest))
+    if RAM and plans:
+        write_out_all(pool, {base(s) for c, _, _ in plans for s in c.sims})
+    jobs = [pool.submit(rollout, c, rest, args.minwin, need=c.sims) for c, _, rest in plans]
+    sols, why = [], collections.Counter()
+    for (c, j, _), fut in zip(plans, jobs):
+        s, fail = fut.result()
+        if s is not None and s.fruits >= args.need_fruits:
+            sols.append(s)
+        elif s is not None:
+            why[f"fruitless@J{j}"] += 1
+        else:
+            why[f"{fail[0]}@J{j}"] += 1
+    return sorted(sols, key=solution_cost), len(jobs), dict(why.most_common(8))
+
+
+HUNT_STATS = {}
+
+
+def pill_hunt(pool, beam, args):
+    """--pill-hunt D: from the top few candidates, every move sequence of up to D moves (node moves through eaten
+    corridors too, so Pac-Man can loop round and wait; turn-backs where there are dots) that eats an energizer and
+    all 4 ghosts after it, alive. 1 s blue levels: the beam ranks single moves and never lines a pill up."""
+    seen_tiles, starts = set(), []
+    HUNT_STATS.clear(); HUNT_STATS.update(pills=0, best=0, fails={})
+    for c in sorted(beam[:args.pill_hunt_cands * 4], key=lambda c: getattr(c, "spread", 999)):  # bunched ghosts first
+        if (c.tile, c.heading) in seen_tiles or not (maze.ENERGIZERS - c.eaten) or c.frames < args.pill_hunt_from:
+            continue
+        seen_tiles.add((c.tile, c.heading)); starts.append(c)
+        HUNT_STATS["spread0"] = min(HUNT_STATS.get("spread0", 999), getattr(c, "spread", 999))
+        if len(starts) >= args.pill_hunt_cands:
+            break
+    frontier = [(c, None) for c in starts]  # (candidate, ghosts count when this path ate its pill)
+    wins, tried = [], 0
+    for step in range(args.pill_hunt + 4):
+        jobs = []
+        for c, g0 in frontier:
+            if g0 is None and step >= args.pill_hunt:
+                continue  # no pill eaten in D moves: the next ones only finish a pill already eaten
+            node, path = maze.next_node(*c.tile, c.heading)
+            exp = f"ok {c.tile[0]} {c.tile[1]} {len(c.eaten)}" if c.route else None
+            for opt in maze.exits(*node):
+                if allowed(c, node, opt):
+                    jobs.append((c, g0, path, opt, pool.submit(run_child, c.sims, c.heading, opt, args.minwin, c.route,
+                                                               exp, len(maze.exits(*node)) == 2, need=c.sims)))
+            for mv, spot, walked in rev_spots(c.tile, c.heading, c.eaten, True, args.pill_hunt_turn):
+                jobs.append((c, g0, walked, mv, pool.submit(run_rev, c.sims, c.heading, spot, exp, len(c.route), need=c.sims)))
+        nxt, keys = [], set()
+        for c, g0, path, opt, fut in jobs:
+            st, sims, res = fut.result()
+            tried += 1
+            if res is None:
+                if g0 is not None:
+                    HUNT_STATS["fails"][st] = HUNT_STATS["fails"].get(st, 0) + 1
+                continue
+            ch = make_child(c, path, opt, sims, res)
+            if g0 is not None or ch.ate_pill:
+                HUNT_STATS["best"] = max(HUNT_STATS["best"], ch.ghosts - (c.ghosts if g0 is None else g0))
+            if ch.ate_pill and g0 is None:
+                HUNT_STATS["pills"] += 1
+                HUNT_STATS["pspread"] = min(HUNT_STATS.get("pspread", 999), getattr(c, "spread", 999))
+            if max(r["gone"] for r in res) - ch.fruits > 2 - NEED_FRUITS:
+                continue
+            left = GOAL - ch.eaten
+            if left and left <= maze.ENERGIZERS:
+                continue
+            if (args.pill_dots and ch.ate_pill
+                    and len(ch.eaten) < args.pill_dots[min(3, 3 - len(left & maze.ENERGIZERS))]):
+                HUNT_STATS["fails"]["pilldots"] = HUNT_STATS["fails"].get("pilldots", 0) + 1
+                continue  # --pill-dots applies to the hunt too
+            if g0 is None and ch.ate_pill:
+                g0 = c.ghosts
+            elif g0 is not None and ch.ate_pill:
+                continue  # a second pill before the first one's 4: wasted
+            if g0 is not None and ch.ghosts >= g0 + 4:
+                wins.append(ch)
+                continue
+            if g0 is not None and step >= args.pill_hunt + 3:
+                continue
+            k = (ch.tile, ch.heading, ch.eaten, ch.frames, g0)
+            if k not in keys:
+                keys.add(k); nxt.append((ch, g0))
+        if len(nxt) > args.pill_hunt_cap:  # keep the paths that ate a pill, then the rest by score
+            nxt.sort(key=lambda x: (x[1] is None, getattr(x[0], "spread", 999) if x[1] is None else -x[0].score))
+            nxt = nxt[:args.pill_hunt_cap]
+        frontier = nxt
+        if not frontier:
+            break
+    wins.sort(key=lambda c: -c.score)
+    return wins, tried, len(starts)
+
+
 SIMS0 = []
 
 
@@ -795,11 +1108,35 @@ CKPT_KEYS = ("depth", "beam", "best_partial", "best_depth", "solution", "snapsho
              "backtracks", "misses", "last_target")
 
 
+def trim_parents(x, memo=None):
+    """A copy of x (Cands in lists / tuples / dicts) whose parent chains stop after BOOEY_DEPTH: all the search
+    reads (ancestors), and an 800-move chain is too deep for pickle."""
+    memo = {} if memo is None else memo
+    if isinstance(x, Cand):
+        if id(x) not in memo:
+            head = cur = copy.copy(x)
+            for _ in range(BOOEY_DEPTH):
+                if cur.parent is None:
+                    break
+                cur.parent = copy.copy(cur.parent); cur = cur.parent
+            cur.parent = None
+            memo[id(x)] = head
+        return memo[id(x)]
+    if isinstance(x, list):
+        return [trim_parents(v, memo) for v in x]
+    if isinstance(x, tuple):
+        return tuple(trim_parents(v, memo) for v in x)
+    if isinstance(x, dict):
+        return {k: trim_parents(v, memo) for k, v in x.items()}
+    return x
+
+
 def save_checkpoint(args, sims0, state, rng):
     """Everything the search loop needs to carry on (--resume), written atomically, with the bytes
     of the savestates it refers to (SHARED: the beam and snapshots were just fetched)."""
-    state = dict(state, rng=rng.getstate(), sims0=sims0, histories=HISTORIES, run=RUN, shared=SHARED)
+    state = dict(state, rng=rng.getstate(), sims0=sims0, histories=HISTORIES, hist_hv=sorted(HIST_HV), hist_clock=HIST_CLOCK, run=RUN, shared=SHARED)
     tmp = args.checkpoint + ".tmp"
+    state = trim_parents(state)
     with open(tmp, "wb") as f:
         pickle.dump(state, f)
     os.replace(tmp, args.checkpoint)
@@ -809,7 +1146,10 @@ def search(pool, sims0, args, log=print, resume=None):
     SIMS0[:] = sims0
     t0 = time.time()
     n = len(sims0)
-    beam = [Cand([], (13, 23), "L", frozenset(), 0, 0.0, 0, sims0, [])]
+    beam = [Cand([], (13, 23), "R" if os.environ.get("PACMAN_HOLD") == "R" else "L", frozenset(), 0, 0.0, 0, sims0, [])]
+    if START_AT:  # --start-walk: from a booeywalk state part way through the level
+        t, h, eaten, fr, fru, g = START_AT
+        beam = [Cand([], t, h, eaten, fr, 0.0, fru, sims0, [], ghosts=g)]
     # --prefix: play a given opening (e.g. a human's, from watch.py) and search on from its end.
     # A late-press variant that dies in the opening is dropped (the player has to avoid that
     # timing) rather than cutting the opening short; only an on-time death ends it.
@@ -824,17 +1164,18 @@ def search(pool, sims0, args, log=print, resume=None):
         LATE_BUDGET = 0 if on_time else budget
         node, path = maze.next_node(*c.tile, c.heading)
         if opt[0] == "x":  # a turn-back (--reverse)
-            mv = {m: (sp, wk) for m, sp, wk in rev_spots(c.tile, c.heading, c.eaten, True)}.get(opt)
+            mv = {m: (sp, wk) for m, sp, wk in rev_spots(c.tile, c.heading, c.eaten, True, 99)}.get(opt)
             st, sims, res = pool.submit(run_rev, c.sims, c.heading, mv[0],
                                         f"ok {c.tile[0]} {c.tile[1]} {len(c.eaten)}" if c.route else None,
-                                        need=c.sims).result() if mv else ("nospot", 0, None)
+                                        len(c.route), need=c.sims).result() if mv else ("nospot", 0, None)
             if res is None:
-                log(f"prefix fails at move {len(c.route) + 1} ({opt}): {st}")
+                log(f"prefix fails at move {len(c.route) + 1} ({opt}): {st} at {c.tile} {c.heading} spots {[m for m, _, _ in rev_spots(c.tile, c.heading, c.eaten, True, 99)]}")
                 break
             beam = [make_child(c, mv[1], opt, sims, res)]
             continue
         while True:
-            st, sims, res = pool.submit(run_child, c.sims, c.heading, opt, args.minwin, c.route,
+            st, sims, res = pool.submit(run_child, c.sims, c.heading, opt, 0, c.route,  # minwin 0: a given opening's
+                                        # press windows are what they are (Race's reversal at a junction has none)
                                         f"ok {c.tile[0]} {c.tile[1]} {len(c.eaten)}" if c.route else None,
                                         len(maze.exits(*node)) == 2, need=c.sims).result()
             if res is not None or sims < n or args.prefix_on_time is not None:
@@ -849,8 +1190,10 @@ def search(pool, sims0, args, log=print, resume=None):
     LATE_BUDGET = budget
     if args.prefix:
         log(f"prefix: {len(beam[0].route)}/{len(tokens(args.prefix))} moves, {len(beam[0].eaten)} dots, {dropped} late variants dropped")
+    pre_n = len(beam[0].segs) if args.prefix and not resume else 0  # --max-empty-run counts only searched moves
     best_partial, best_depth, solution = beam[0], len(beam[0].route), None
     found = {}  # --solutions: route -> clearing candidate
+    join_tried = set()  # --join: (route, J) already played
 
     def collect(sol):
         """Record a clearing route; once --solutions of them are found, the best is the answer."""
@@ -883,10 +1226,11 @@ def search(pool, sims0, args, log=print, resume=None):
         depth -= 1
     while True:
         depth += 1
+        DEPTH[0] = depth
         if depth % 5 == 0 and not (snapshots and snapshots[-1][0] == depth):
             snapshots = (snapshots + [(depth, beam)])[-args.snapshots:]
             write_out_all(pool, {base(s) for c in beam for s in c.sims})
-            if args.checkpoint:
+            if args.checkpoint and depth >= args.checkpoint_from and depth % args.checkpoint_every == 0:
                 save_checkpoint(args, sims0, dict(
                     depth=depth, beam=beam, best_partial=best_partial, best_depth=best_depth, solution=solution,
                     snapshots=snapshots, last_beam=last_beam, backtracks=backtracks, misses=misses,
@@ -901,20 +1245,63 @@ def search(pool, sims0, args, log=print, resume=None):
                 if allowed(c, node, opt):
                     jobs.append((c, path, opt, pool.submit(run_child, c.sims, c.heading, opt, args.minwin, c.route,
                                                          f"ok {c.tile[0]} {c.tile[1]} {len(c.eaten)}" if c.route else None,
-                                                         len(maze.exits(*node)) == 2, need=c.sims)))
+                                                         len(maze.exits(*node)) == 2,
+                                                         tuple(maze.ENERGIZERS - c.eaten) if PILL_PROBE else (),
+                                                         need=c.sims)))
             for mv, spot, walked in (rev_spots(c.tile, c.heading, c.eaten, REVERSE_ANY) if REVERSE else []):
                 jobs.append((c, walked, mv, pool.submit(run_rev, c.sims, c.heading, spot,
                                                         f"ok {c.tile[0]} {c.tile[1]} {len(c.eaten)}" if c.route else None,
-                                                        need=c.sims)))
+                                                        len(c.route), need=c.sims)))
         children, fails, by_sim = {}, {}, {}
 
         def consider(ch, st, res):
+            if ch.dropped > DROP_SIMS and DROP_SIMS:
+                fails["dropped"] = fails.get("dropped", 0) + 1  # --drop-sims: too many sloppy games lost
+                return
             if len(ch.route) > args.min_ghost_from and ch.segs[-1]["mind"] < args.min_ghost:
                 fails["ghost"] = fails.get("ghost", 0) + 1  # --min-ghost: a ghost came too close
                 return
             if max(r["gone"] for r in res) - ch.fruits > 2 - NEED_FRUITS:
                 fails["fruitless"] = fails.get("fruitless", 0) + 1  # --need-fruits: a fruit came and went uneaten
                 return
+            left = GOAL - ch.eaten
+            if ALL_GHOSTS and left and left <= maze.ENERGIZERS:
+                fails["lastpill"] = fails.get("lastpill", 0) + 1  # --all-ghosts: an energizer as the last dot ends
+                return  # the level with all 4 ghosts still blue
+            if ALL_GHOSTS and left & maze.ENERGIZERS and len(left - maze.ENERGIZERS) < max(1, args.last_pill_left):
+                fails["pillstuck"] = fails.get("pillstuck", 0) + 1  # an energizer still to eat, too few dots left
+                return  # to keep back after it: a dead end that only shows at the end
+            if (ALL_GHOSTS and args.pill_spread and len(left & maze.ENERGIZERS) > 1
+                    and len(left - maze.ENERGIZERS) < (len(left & maze.ENERGIZERS) - 1) * args.pill_spread
+                    + args.last_pill_left):
+                fails["pillspread"] = fails.get("pillspread", 0) + 1  # --pill-spread: energizers saved for the end,
+                return  # too few dots left to space them out (the beam's way round a ghost miss)
+            if ALL_GHOSTS and getattr(ch, "pill_left", None) is not None and ch.pill_left < args.last_pill_left:
+                fails["pillleft"] = fails.get("pillleft", 0) + 1  # --last-pill-left: too few dots kept back
+                return
+            if (ALL_GHOSTS and args.last_pill_gate and getattr(ch, "pill_left", None) is not None
+                    and ch.pill_far > args.last_pill_gate):
+                fails["lastgate"] = fails.get("lastgate", 0) + 1  # --last-pill-gate: the same, last energizer only
+                return
+            if ALL_GHOSTS and args.pill_after and getattr(ch, "ate_pill", False) and ch.frames < args.pill_after:
+                fails["pillearly"] = fails.get("pillearly", 0) + 1  # --pill-after: 1 s blue levels; the ghosts only
+                return  # bunch once scatter/chase ends, so the energizers wait (Pac-Man loiters)
+            if (ALL_GHOSTS and args.pill_dots and getattr(ch, "ate_pill", False)
+                    and len(ch.eaten) < args.pill_dots[min(3, 3 - len(left & maze.ENERGIZERS))]):
+                fails["pilldots"] = fails.get("pilldots", 0) + 1  # --pill-dots: energizer k eaten with too few
+                return  # dots before it (Race on L2 waits: 97/147/201/219)
+            if ALL_GHOSTS and args.pill_gate and getattr(ch, "pill_far", 0) > args.pill_gate:
+                fails["pillgate"] = fails.get("pillgate", 0) + 1  # --pill-gate: ghosts too spread out to eat all 4
+                return
+            if args.max_empty_run and not finished(ch):
+                run = 0
+                for sg in reversed(ch.segs[pre_n:]):
+                    if not sg.get("empty"):
+                        break
+                    run += 1
+                if run > args.max_empty_run:
+                    fails["emptyrun"] = fails.get("emptyrun", 0) + 1  # --max-empty-run: too long without a dot
+                    return
             r0 = res[0]
             if r0["dots"] != len(ch.eaten) and args.debug:
                 print(f"DOTMISMATCH game={r0['dots']} mine={len(ch.eaten)} route={''.join(ch.route)}", flush=True)
@@ -927,11 +1314,31 @@ def search(pool, sims0, args, log=print, resume=None):
                     collect(ch)
                 return
             key = (ch.tile, ch.heading, ch.eaten)
-            if key not in children or children[key].score < ch.score:
+            if args.key_keep > 1:  # --key-keep: several per state (they differ in ghost positions the key leaves out)
+                ks = [(key, i) for i in range(args.key_keep)]
+                free = [k for k in ks if k not in children]
+                worst = min(ks, key=lambda k: children[k].score if k in children else -1e18)
+                slot = free[0] if free else worst
+                if slot not in children or children[slot].score < ch.score:
+                    children[slot] = ch
+            elif key not in children or children[key].score < ch.score:
                 children[key] = ch
+            if args.keep_fast:  # also keep the fastest way here: the best-scoring one can be slower (ghost terms)
+                fk = key + ("fast",)
+                if fk not in children or children[fk].frames > ch.frames:
+                    children[fk] = ch
         deaths = []
+        tw = tokens(args.trace) if args.trace else None
         for c, path, opt, fut in jobs:
             st, sims, res = fut.result()
+            if tw and c.route + [opt] == tw[:len(c.route) + 1]:
+                before = dict(fails)
+                if res is not None:
+                    consider(make_child(c, path, opt, sims, res), st, res)
+                log(f"trace job {opt}: st={st} res={'none' if res is None else 'ok'} "
+                    f"new fails {({k: v - before.get(k, 0) for k, v in fails.items() if v != before.get(k, 0)})}")
+                if res is not None:
+                    continue
             if res is None:
                 who = sim_label(sims0, sims)
                 fails[st] = fails.get(st, 0) + 1
@@ -966,7 +1373,7 @@ def search(pool, sims0, args, log=print, resume=None):
             if res[-1][0]["mind"] < 6:
                 fails["booey-through"] = fails.get("booey-through", 0) + 1
             consider(ch, st, res[-1])
-        ranked = sorted(children.values(), key=lambda c: -c.score)
+        ranked = sorted({id(c): c for c in children.values()}.values(), key=lambda c: -c.score)
         per, fam, beam, held_back = {}, {}, [], []
         for c in ranked:
             k = (c.tile, c.heading)
@@ -981,7 +1388,25 @@ def search(pool, sims0, args, log=print, resume=None):
             if len(beam) >= args.beam:
                 break
         beam += held_back[:args.beam - len(beam)]
+        if args.fast_slots:  # also keep the fastest few children at each dot count (score can rank them out)
+            inb, bydots = {id(c) for c in beam}, {}
+            for c in sorted(ranked, key=lambda c: c.frames):
+                g = bydots.setdefault(len(c.eaten), [])
+                if len(g) < args.fast_slots:
+                    g.append(c)
+            beam += [c for g in bydots.values() for c in g if id(c) not in inb]
         beam.sort(key=lambda c: -c.score)
+        if args.trace:  # --trace: where does a known route stand at this depth?
+            want = tokens(args.trace)[:len(ranked[0].route)] if ranked else []
+            hit = [i for i, c in enumerate(ranked) if c.route == want]
+            if hit:
+                c = ranked[hit[0]]
+                log(f"d={depth} trace: rank {hit[0]}/{len(ranked)} {'IN' if any(b is c for b in beam) else 'OUT'} "
+                    f"score {c.score:.0f} (beam last {beam[-1].score:.0f}) frames {c.frames} dots {len(c.eaten)} "
+                    f"tile-full {per.get((c.tile, c.heading), 0)} family-full {fam.get(tuple(c.route[:-args.family_depth]) if args.family_depth else None, 0)}")
+            else:
+                par = [c for c in last_beam if c.route == want[:-1]] if last_beam else []
+                log(f"d={depth} trace: LOST (parent {'in' if par else 'not in'} beam)")
         if args.endgame and solution is None and beam and depth % args.endgame_every == 0:
             sols, njobs, why = endgame(pool, beam, args, rng)
             if njobs:
@@ -989,6 +1414,19 @@ def search(pool, sims0, args, log=print, resume=None):
                     f"{f'CLEARED x{len(sols)}' if sols else 'none cleared'} {why}")
             for sol in sols:
                 collect(sol)
+        if JOIN and solution is None and beam:
+            sols, njobs, why = join(pool, beam, args, join_tried)
+            if njobs:
+                log(f"d={depth} join: {njobs} rejoins tried -> {f'CLEARED x{len(sols)}' if sols else 'none cleared'} {why}")
+            for sol in sols:
+                collect(sol)
+        if args.pill_hunt and solution is None and beam and depth % args.pill_hunt_every == 0:
+            wins, ntried, nst = pill_hunt(pool, beam, args)
+            if nst:
+                log(f"d={depth} pill hunt: {nst} starts (tightest ghosts {HUNT_STATS.get('spread0')} px), {ntried} moves tried -> {len(wins)} with all 4; {HUNT_STATS['pills']} ate a pill, most ghosts {HUNT_STATS['best']}, tightest at a pill {HUNT_STATS.get('pspread')} px, after-pill fails {HUNT_STATS['fails']}"
+                    + (f" (best {len(wins[0].eaten)} dots, {wins[0].frames} fr)" if wins else ""))
+            if wins:
+                beam = (wins[:max(1, args.beam // 4)] + beam)[:args.beam]
         if beam and len(beam[0].eaten) > len(best_partial.eaten):
             best_partial, best_depth, misses = beam[0], depth, 0
         if beam:
@@ -1035,6 +1473,9 @@ def search(pool, sims0, args, log=print, resume=None):
                 f"best={len(top.eaten) if top else '-'} fruit={top.fruits if top else '-'} "
                 f"t={time.time() - t0:.0f}s{ram} busy={sum(pool.busy) / max(1e-9, (time.time() - t0) * pool.n):.0%}"
                 + (f" copy={COPY_SECONDS[0]:.0f}s" if RAM else ""))
+            if _worker.CMD_TIME:  # PACMAN_CMDPROF=1
+                log(f"d={depth} cmdprof: busy={sum(pool.busy):.0f}s " + " ".join(
+                    f"{k}={n}/{t:.0f}s" for k, (n, t) in sorted(_worker.CMD_TIME.items(), key=lambda kv: -kv[1][1])))
         keep = ({s for c in beam for s in c.sims} | set(solution.sims if solution else []) | set(sims0)
                 | {s for _, snap in snapshots for c in snap for s in c.sims}
                 | {s for c in beam + [c for _, snap in snapshots for c in snap] for a in ancestors(c, BOOEY_DEPTH)
@@ -1049,7 +1490,7 @@ def summarize(c, levels, cleared):
     return dict(levels=levels, cleared=cleared, dots=len(c.eaten), frames=c.frames, fruits=c.fruits, ghosts=c.ghosts,
                 route="".join(c.route), n_moves=len(c.route), n_turns=len(turns),
                 min_window=min((s["win"] for s in turns), default=99), segs=c.segs, end_sims=c.sims,
-                goal_at=len(c.route) - c.after if c.after >= 0 else None)
+                goal_at=len(c.route) - c.after if c.after >= 0 else None, dropped=c.dropped)
 
 
 def main():
@@ -1068,6 +1509,10 @@ def main():
                     help="score penalty per empty tile walked between the groups of dots left (a dot is worth 10)")
     ap.add_argument("--family-depth", type=int, default=0,
                     help="with --family-cap: candidates sharing their route up to this many moves ago are a family")
+    ap.add_argument("--keep-fast", action="store_true", help="per (tile, heading, dots) state keep the fastest child too, not only the best-scoring")
+    ap.add_argument("--fast-slots", type=int, default=0, help="beyond --beam, keep the N fastest children at each dot count")
+    ap.add_argument("--trace", default="", help="debug: log the rank of this route's prefix at each depth")
+    ap.add_argument("--key-keep", type=int, default=1, help="keep the N best-scoring children per (tile, heading, dots) state, not 1")
     ap.add_argument("--family-cap", type=int, default=8, help="--family-depth: most candidates kept per family")
     ap.add_argument("--corner-minwin", type=int, default=5)
     ap.add_argument("--endgame", type=int, default=40, help="plan full cleanups once this few dots are left (0=off)")
@@ -1075,8 +1520,46 @@ def main():
     ap.add_argument("--endgame-cands", type=int, default=12)
     ap.add_argument("--endgame-plans", type=int, default=12)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--ghost-pull", type=float, default=0,
+                    help="--all-ghosts: score cost per tile from the closest blue ghost at each move's end (try 20)")
+    ap.add_argument("--pill-gate", type=int, default=0,
+                    help="--all-ghosts: prune moves that eat an energizer while a blue ghost is more px away than this")
+    ap.add_argument("--last-pill-gate", type=int, default=0,
+                    help="--all-ghosts: --pill-gate for the last energizer only")
+    ap.add_argument("--last-pill-left", type=int, default=0,
+                    help="--all-ghosts: prune moves that eat the last energizer with fewer dots than this left")
+    ap.add_argument("--pill-spread", type=int, default=0,
+                    help="--all-ghosts: prune states with n energizers left and fewer than (n-1)*this + --last-pill-left dots")
+    ap.add_argument("--pill-after", type=int, default=0,
+                    help="--all-ghosts: prune moves that eat an energizer before this frame")
+    ap.add_argument("--pill-dots", type=lambda v: [int(x) for x in v.split(",")], default=None,
+                    help="--all-ghosts: a,b,c,d: prune moves that eat energizer k with fewer than the k-th count of dots eaten")
+    ap.add_argument("--bunch-cost", type=float, default=0,
+                    help="--all-ghosts: score per tile to the farthest ghost (not eyes) at a move's end, while energizers are left and none is blue")
+    ap.add_argument("--bunch-from", type=int, default=0, help="--bunch-cost only from this frame")
+    ap.add_argument("--bunch-always", action="store_true", help="--bunch-cost also after the last energizer is eaten")
+    ap.add_argument("--pill-probe", type=int, default=0,
+                    help="--all-ghosts, emu: at each move's end, test-eat every energizer within this many tiles "
+                         "(shortest way) and time the ghost tour after it (pillprobe.py); used by --probe-cost")
+    ap.add_argument("--probe-cost", type=float, default=0,
+                    help="--pill-probe: score per tile the best probed energizer's still-ghost tour runs past its blue time")
+    ap.add_argument("--blue-bound", action="store_true",
+                    help="--all-ghosts, emu: drop a move that ends with blue ghosts that can't all be reached in "
+                         "the blue time left, even if they came straight at Pac-Man (pillprobe.bound_frames)")
+    ap.add_argument("--pill-hunt", type=int, default=0,
+                    help="--all-ghosts: every so often, try every <= this many moves from the top candidates that eat an energizer and its 4 ghosts")
+    ap.add_argument("--pill-hunt-every", type=int, default=10)
+    ap.add_argument("--pill-hunt-turn", type=int, default=3, help="hunt turn-backs on any of the next this many tiles, dots or not")
+    ap.add_argument("--pill-hunt-from", type=int, default=0, help="hunt only from candidates at least this many frames in")
+    ap.add_argument("--pill-hunt-cands", type=int, default=6)
+    ap.add_argument("--pill-hunt-cap", type=int, default=4000, help="paths kept per hunt step")
     ap.add_argument("--prefix", default="", help="opening route to play before searching (e.g. from watch.py)")
     ap.add_argument("--backtracks", type=int, default=20, help="max rewinds on dead ends (0 = old behaviour)")
+    ap.add_argument("--checkpoint-from", type=int, default=20, help="no checkpoint before this move (early moves take seconds to redo)")
+    ap.add_argument("--checkpoint-every", type=int, default=10, help="write the checkpoint every N moves (a multiple of 5)")
+    ap.add_argument("--health-every", type=int, default=60, help="seconds between HEALTH lines in the log")
+    ap.add_argument("--min-free", type=int, default=1024, help="HEALTH WARN lowmem under this many MB free on the machine")
+    ap.add_argument("--max-mb", type=int, default=2500, help="HEALTH WARN bigmem when this process's private memory is over this (MB)")
     ap.add_argument("--snapshots", type=int, default=8, help="beam snapshots kept for backtracking (one per 5 moves)")
     ap.add_argument("--no-late", action="store_true", help="don't test late presses at tight corners")
     ap.add_argument("--jitter-sims", type=int, default=0,
@@ -1085,6 +1568,16 @@ def main():
     ap.add_argument("--jitter-corner", type=int, default=10, help="jitter sims: max frames late at corners")
     ap.add_argument("--fixed-sims", default="",
                     help="comma list K: per level, a sim that presses every turn exactly K frames late")
+    ap.add_argument("--squeeze", type=int, default=0,
+                    help="PX: fail a move where two ghosts (out of the house, on opposite sides of Pac-Man, both "
+                         "closing in) are both within PX px; the farther one's distance is what counts")
+    ap.add_argument("--ramp-min-ghost", type=int, default=None,
+                    help="PX: a --ramp-sims sim fails when a ghost comes within PX px (default max(--min-ghost, 8))")
+    ap.add_argument("--squeeze-from", type=int, default=0, help="--squeeze only from this move number on")
+    ap.add_argument("--ramp-sims", default="", metavar="RATE:CUSHION[,...]",
+                    help="per level, a sim that must live (no ghost within 8 px / --min-ghost) while falling behind to "
+                         "CUSHION + RATE * move frames late at every move, the lateness added at corner turns")
+    ap.add_argument("--ramp-levels", default="", help="--ramp-sims only on these levels (default all)")
     ap.add_argument("--history-sims", default="",
                     help="exhaust.py --dump file: per level, a sim replaying each distinct lateness history "
                          "(e.g. every way the opening can end), on time after it")
@@ -1095,16 +1588,31 @@ def main():
                     help="--booey: also try pressing the move 2 (.. N) before the deadly one late")
     ap.add_argument("--guide", metavar="FILE[:i]",
                     help="follow a floor.py walk's dot order (i: its \"walks\" entry); see --guide-cost")
+    ap.add_argument("--join", metavar="FILE[:A-B]",
+                    help="also try rejoining a known route: from a candidate on the tile and heading the route had before "
+                         "its move J (A<=J<=B) with every dot it had eaten by then, play the route's moves J.. on all sims")
+    ap.add_argument("--join-guide", action="store_true",
+                    help="--join: also follow the known route's dot order (--guide-cost / --guide-slack)")
     ap.add_argument("--guide-cost", type=float, default=20.0,
                     help="--guide: score cost per eaten dot outside the guide's first len(eaten) + --guide-slack")
     ap.add_argument("--guide-slack", type=int, default=10,
                     help="--guide: dots this far ahead in the guide's order count as in order")
+    ap.add_argument("--guide-until", type=int, default=0,
+                    help="--guide: follow it only until this many dots are eaten, then score as without it (0: all)")
     ap.add_argument("--booey", type=int, default=0,
                     help="K: when a move dies, retry it after pressing the move before 1..K frames late (\"R4\"), "
                          "to pass through the ghost (a booey) or dodge it; for the L21 speed route only")
     ap.add_argument("--reverse-any", action="store_true", help="--reverse, and turn back on any uneaten dot ahead (\"x<i>\")")
     ap.add_argument("--frame-cost", type=float, default=0.25, help="score penalty per frame (a dot is worth 10)")
     ap.add_argument("--turn-cost", type=float, default=0, help="score penalty per turn (a dot is worth 10)")
+    ap.add_argument("--empty-cost", type=float, default=0,
+                    help="score penalty per move that eats no dot, e.g. a loop to wait out the ghosts (a dot is worth 10)")
+    ap.add_argument("--max-empty-run", type=int, default=0,
+                    help="N: drop a branch once it makes more than N moves in a row that eat no dot (0: no limit)")
+    ap.add_argument("--drop-sims", type=int, default=0,
+                    help="N: a jitter/history sim that dies (or meets a ghost, --min-ghost) is let go instead of "
+                         "failing the move, up to N per route, each costing --drop-cost (on-time sims never)")
+    ap.add_argument("--drop-cost", type=float, default=300.0, help="--drop-sims: score cost per sim let go")
     ap.add_argument("--late-rel", action="store_true",
                     help="jitter/fixed sims press K frames after the last clean-cornering point (4px before the "
                          "turn) instead of K frames after leaving the previous junction")
@@ -1122,6 +1630,8 @@ def main():
                     help="goal: every dot except the 4 energizer pockets (maze.POCKETS), never entering them")
     ap.add_argument("--safe-after", type=int, default=3,
                     help="--leave-pockets: moves every sim must survive after the goal is reached")
+    ap.add_argument("--start-walk", default=None, metavar="WALK.json:K",
+                    help="start from a booeywalk result played to walk index K (one level; PACMAN_HOLD as for it)")
     ap.add_argument("--checkpoint", default=None,
                     help="write the search state here every 5 moves (default: <out>.ckpt; 'none' = off)")
     ap.add_argument("--resume", action="store_true",
@@ -1143,25 +1653,43 @@ def main():
                     help="every energizer must be followed by all 4 ghosts eaten, by every sim (else the move fails)")
     ap.add_argument("--min-ghost", type=int, default=0, metavar="PX",
                     help="drop a move if any sim lets a ghost come closer than PX pixels (|dx|+|dy|, 8 per tile)")
+    ap.add_argument("--ghost-paths", default="", metavar="PX[:K[:W]]",
+                    help="emu: drop a move if any ghost, in any game this move plays (on time, every lateness sim, "
+                         "and this move's press 1..K frames late from each on-time game, default 3), comes within PX "
+                         "px of Pac-Man in any of those games at the same scatter/chase clock (+-W frames): where a "
+                         "ghost goes in some lateness case, Pac-Man must not go in any (from --min-ghost-from)")
     ap.add_argument("--min-ghost-from", type=int, default=0, metavar="N",
                     help="--min-ghost: only from move N+1 on")
     ap.add_argument("--out", default="result.json")
     args = ap.parse_args()
-    global SUBDIR, RAM, CLUSTER_COST, GAP_COST, CORNER_MINWIN, LATE_VARIANTS, TURN_COST, JITTER, JITTER_CORNER, LATE_REL, GOAL, AVOID, BRANCH, BRANCH_CAP, SAFE_AFTER, LATE_BUDGET, NEED_FRUITS, FIRST_FRUIT, RAM_CAP, ALL_GHOSTS, FRAME_COST, REVERSE, REVERSE_ANY, SCORE_NOISE, SEED, FRUIT_PULL, BOOEY, BOOEY_DEPTH, GUIDE_COST, GUIDE_SLACK
+    global GHOST_PATHS, SUBDIR, RAM, EMPTY_COST, CLUSTER_COST, GAP_COST, CORNER_MINWIN, LATE_VARIANTS, TURN_COST, JITTER, JITTER_CORNER, LATE_REL, GOAL, AVOID, BRANCH, BRANCH_CAP, SAFE_AFTER, LATE_BUDGET, NEED_FRUITS, FIRST_FRUIT, RAM_CAP, ALL_GHOSTS, FRAME_COST, REVERSE, REVERSE_ANY, SCORE_NOISE, SEED, FRUIT_PULL, BOOEY, BOOEY_DEPTH, GUIDE_COST, GUIDE_SLACK, GUIDE_UNTIL, DROP_SIMS, DROP_COST, MIN_GHOST, MIN_GHOST_FROM, SQUEEZE, SQUEEZE_FROM, RAMP_MIN_GHOST, GHOST_PULL, BUNCH_COST, BUNCH_FROM, BUNCH_ALWAYS, PILL_PROBE, PROBE_COST, BLUE_BOUND
     CLUSTER_COST, CORNER_MINWIN, GAP_COST = args.cluster_cost, args.corner_minwin, args.gap_cost
     SCORE_NOISE, SEED, FRUIT_PULL = args.score_noise, args.seed, args.fruit_pull
     FRAME_COST, REVERSE, REVERSE_ANY = args.frame_cost, args.reverse or args.reverse_any, args.reverse_any
     BOOEY, BOOEY_DEPTH = args.booey, args.booey_depth
-    GUIDE_COST, GUIDE_SLACK = args.guide_cost, args.guide_slack
+    GUIDE_COST, GUIDE_SLACK, GUIDE_UNTIL = args.guide_cost, args.guide_slack, args.guide_until
     if args.guide:
         load_guide(args.guide)
+    if args.join:
+        load_join(args.join, args.join_guide)
     assert not (REVERSE and args.branch), "--reverse: no --branch yet"
-    LATE_VARIANTS = not args.no_late and not args.jitter_sims and not args.fixed_sims and not args.history_sims
+    LATE_VARIANTS = not args.no_late and not args.jitter_sims and not args.fixed_sims and not args.history_sims and not args.ramp_sims
     TURN_COST, JITTER, JITTER_CORNER = args.turn_cost, args.jitter, args.jitter_corner
+    EMPTY_COST = args.empty_cost
     LATE_REL = args.late_rel
+    if args.ghost_paths:
+        gp = list(map(int, args.ghost_paths.split(":"))) + [3, 0]
+        GHOST_PATHS = (gp[0], gp[1] if len(args.ghost_paths.split(":")) > 1 else 3, gp[2] if len(args.ghost_paths.split(":")) > 2 else 0)
+    DROP_SIMS, DROP_COST, MIN_GHOST, MIN_GHOST_FROM = args.drop_sims, args.drop_cost, args.min_ghost, args.min_ghost_from
+    SQUEEZE, SQUEEZE_FROM = args.squeeze, args.squeeze_from
+    RAMP_MIN_GHOST = args.ramp_min_ghost if args.ramp_min_ghost is not None else max(args.min_ghost, 8)
     BRANCH, BRANCH_CAP = args.branch, args.branch_cap
     NEED_FRUITS = args.need_fruits
     ALL_GHOSTS = args.all_ghosts
+    GHOST_PULL = args.ghost_pull
+    BUNCH_COST, BUNCH_FROM = args.bunch_cost, args.bunch_from
+    BUNCH_ALWAYS = args.bunch_always
+    PILL_PROBE, PROBE_COST, BLUE_BOUND = args.pill_probe, args.probe_cost, args.blue_bound
     FIRST_FRUIT = args.first_fruit
     if args.late_budget is not None:
         LATE_BUDGET = args.late_budget
@@ -1176,6 +1704,8 @@ def main():
     RAM = not args.no_ram
     RAM_CAP = args.ram_cap
     if not args.mame:
+        if not args.resume:  # a resumed run still needs its dead run's savestates
+            clean_orphans("emu")
         SUBDIR = "emu"
         pool = Pool(args.workers, "emu", idle=not args.no_idle_skip)
     else:
@@ -1186,19 +1716,42 @@ def main():
     resume = None
     if args.resume:
         resume = pickle.load(open(args.checkpoint, "rb"))
-        HISTORIES.update(resume["histories"])
-        SHARED.update(resume.get("shared", {}))
+        HISTORIES.update(resume["histories"]); HIST_HV.update(resume.get("hist_hv", []))
+        HIST_CLOCK.update(resume.get("hist_clock", {}))
+        SHARED.update({k: v if v[:2] == bytes([0x78, 0x9C]) else zlib.compress(v, 6)  # older checkpoints: raw bytes
+                       for k, v in resume.get("shared", {}).items()})
         FILED.update(SHARED)
+    mon_t0 = time.time()
+    mon = health.Monitor(lambda s: print(s, flush=True), lambda: dict(jobs=pool.done, d=DEPTH[0], ram_states=len(OWNER),
+                                           shared=f"{sum(map(len, SHARED.values())) >> 20}MB",
+                                           busy=f"{sum(pool.busy) / max(1e-9, (time.time() - mon_t0) * pool.n):.0%}"),
+                         every=args.health_every, min_free=args.min_free, max_mb=args.max_mb)
+    if args.start_walk and not resume:
+        args.starts = start_walk(args.start_walk, levels)
     sims0 = resume["sims0"] if resume else args.starts.split(",") if args.starts else make_starts(pool, levels)
     fixed = [int(k) for k in args.fixed_sims.split(",") if k]
     sims0 += [] if resume else ([f"{s}~{100 * (j + 1) + k}" for k in range(args.jitter_sims) for j, s in enumerate(sims0)]
               + [f"{s}~f{k}" for k in fixed for s in sims0])
+    if args.ramp_sims and not resume:
+        for spec in args.ramp_sims.split(","):
+            rate, cush = spec.split(":")
+            rl = [int(x) for x in args.ramp_levels.split(",")] if args.ramp_levels else levels
+            sims0 += [f"{s}~r{float(rate):g}_{float(cush):g}_0_{li}" for li, s in enumerate(list(sims0[:len(levels)]))
+                      if levels[li] in rl]
     if args.history_sims and not resume:
         hist = json.load(open(args.history_sims))
         for lv, s in zip(levels, list(sims0[:len(levels)])):
             for j, h in enumerate(hist.get(str(lv), [])):
-                if any(h):  # the all-on-time history is the level's own sim
+                ck = None
+                hv = False
+                if isinstance(h, dict):
+                    h, ck, hv = h["late"], h.get("clock"), h.get("hv", False)
+                if any(h) or ck:  # the all-on-time history is the level's own sim
                     HISTORIES[f"h{lv}_{j}"] = h
+                    if hv:
+                        HIST_HV.add(f"h{lv}_{j}")
+                    if ck:
+                        HIST_CLOCK[f"h{lv}_{j}"] = tuple(ck)
                     sims0.append(f"{s}~h{lv}_{j}")
     solution, partial = search(pool, sims0, args, log=lambda s: print(s, flush=True), resume=resume)
     out = summarize(solution or partial, levels, solution is not None)
@@ -1208,6 +1761,8 @@ def main():
         out["min_window"], out["route"]))
     pool.close()
     cleanup(set(), "*")
+    if args.checkpoint and os.path.exists(args.checkpoint):  # ~3 GB each; only --resume of an unfinished run needs it
+        os.remove(args.checkpoint)
     if resume and resume["run"] != RUN:  # the savestates the checkpointed run left behind
         for f in (STATE_DIR / SUBDIR).glob(f"{resume['run']}*.sta"):
             try:

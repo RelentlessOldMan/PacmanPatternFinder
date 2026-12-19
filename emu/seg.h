@@ -59,6 +59,62 @@ static int ghost_min_dist(pm *m) {
   return best;
 }
 
+/* the same over ghosts that are blue (0x4DA7+g, --all-ghosts' pull: blue = 1) or not (blue = 0; eyes, 0x4DAC+g != 0,
+   left out: they can't catch Pac-Man) */
+static int ghost_dist_by(pm *m, int blue) {
+  int x = RD(0x4D09), y = RD(0x4D08), best = 999;
+  for (int g = 0; g < 4; g++) {
+    if ((RD(0x4DA7 + g) != 0) != blue || (!blue && RD(0x4DAC + g))) continue;
+    int dd = abs(RD(0x4D01 + g * 2) - x) + abs(RD(0x4D00 + g * 2) - y);
+    if (dd < best) best = dd;
+  }
+  return best;
+}
+
+/* the farthest blue ghost (blue flag set, not eyes) from Pac-Man, px; 0 = none */
+static int ghost_far_blue(pm *m) {
+  int x = RD(0x4D09), y = RD(0x4D08), far = 0;
+  for (int g = 0; g < 4; g++) {
+    if (!RD(0x4DA7 + g) || RD(0x4DAC + g)) continue;
+    int dd = abs(RD(0x4D01 + g * 2) - x) + abs(RD(0x4D00 + g * 2) - y);
+    if (dd > far) far = dd;
+  }
+  return far;
+}
+
+/* the farthest ghost that isn't eyes from Pac-Man, px, blue or not: how bunched the four are (an energizer on a
+   1 s blue level only gets all 4 when they're tight round Pac-Man) */
+static int ghost_spread(pm *m) {
+  int x = RD(0x4D09), y = RD(0x4D08), far = 0;
+  for (int g = 0; g < 4; g++) {
+    if (RD(0x4DAC + g)) continue;
+    int dd = abs(RD(0x4D01 + g * 2) - x) + abs(RD(0x4D00 + g * 2) - y);
+    if (dd > far) far = dd;
+  }
+  return far;
+}
+
+/* squeeze: two ghosts out of the house (0x4DA0+g == 1) on opposite sides of Pac-Man (their offsets point apart),
+   both within SQ_R px and closing in (nearer than last frame, or within 16 px). Returns the farther one's distance
+   for the tightest such pair this frame (999 = none); pd holds each ghost's distance last frame. */
+#define SQ_R 80
+static int squeeze(pm *m, int *pd) {
+  int x = RD(0x4D09), y = RD(0x4D08), dx[4], dy[4], d[4], c[4], best = 999;
+  for (int g = 0; g < 4; g++) {
+    dy[g] = RD(0x4D00 + g * 2) - y; dx[g] = RD(0x4D01 + g * 2) - x;
+    d[g] = abs(dx[g]) + abs(dy[g]);
+    c[g] = RD(0x4DA0 + g) == 1 && d[g] <= SQ_R && (d[g] < pd[g] || d[g] <= 16);
+    pd[g] = d[g];
+  }
+  for (int i = 0; i < 4; i++)
+    for (int j = i + 1; j < 4; j++)
+      if (c[i] && c[j] && dx[i] * dx[j] + dy[i] * dy[j] < 0) {
+        int v = d[i] > d[j] ? d[i] : d[j];
+        if (v < best) best = v;
+      }
+  return best;
+}
+
 static int bcd(int v) { return (v >> 4) * 10 + (v & 15); }
 static int score(pm *m) { return bcd(RD(0x4E80)) + bcd(RD(0x4E81)) * 100 + bcd(RD(0x4E82)) * 10000; }
 static int fruit_points(int d) {
@@ -68,7 +124,8 @@ static int fruit_points(int d) {
 typedef struct {
   int want, pol_e, policy, lag, nxt, nxt_delay, d, mc, mr;
   int n, pressed, trigger, entered, mind, lastx, lasty, still, win, fruits, last_score, lead_at;
-  int ghosts, gmiss, last_a6, last_d0; /* ghosts eaten; an energizer ended with < 4 eaten */
+  int ghosts, gmiss, last_a6, last_d0, mindh; /* ghosts eaten; an energizer ended with < 4 eaten */
+  int sq, pd[4]; /* tightest squeeze this segment (see squeeze); ghost distances last frame */
 } seg_t;
 
 #define NONE (-100000)
@@ -85,10 +142,11 @@ static int seg_start(pm *m, seg_t *g, int want, int pol_e, int policy, int lag, 
   memset(g, 0, sizeof *g);
   g->want = want; g->pol_e = pol_e; g->policy = policy; g->lag = lag; g->nxt = nxt; g->nxt_delay = nxt_delay;
   g->d = d; g->mc = mc; g->mr = mr;
-  g->trigger = NONE; g->mind = 999; g->lastx = g->lasty = -1;
+  g->trigger = NONE; g->mind = g->mindh = 999; g->lastx = g->lasty = -1;
   g->ghosts = g->gmiss = 0; g->last_a6 = RD(0x4DA6); g->last_d0 = RD(0x4DD0);
   if (m->mark) { g->last_a6 = m->mark_a6; g->last_d0 = m->mark_d0; m->mark = 0; } /* count the load's frame too */
   g->win = (want == d) ? 99 : NONE;
+  g->sq = 999; squeeze(m, g->pd); /* seeds pd: nothing counts as closing on the first frame */
   g->last_score = score(m); g->lead_at = NONE;
   return 1;
 }
@@ -103,6 +161,11 @@ static void seg_before(pm *m, seg_t *g) {
   if (g->nxt >= 0 && g->lead_at != NONE && g->n - g->lead_at == g->nxt_delay) { pm_joy(m, g->nxt); g->nxt = -1; }
 }
 
+#define TRACEW 11
+/* pm_trace: record every following seg frame into buf (cap frames; NULL stops); pm_trace_n: frames so far */
+EXPORT void pm_trace(pm *m, int16_t *buf, int cap) { m->trace = buf; m->trace_cap = cap; m->trace_n = 0; }
+EXPORT int pm_trace_n(pm *m) { return m->trace_n; }
+
 enum { ST_NONE, ST_OK, ST_CLEAR, ST_DEAD, ST_MISS, ST_STUCK, ST_TIMEOUT, ST_NONODE };
 
 static int seg_after(pm *m, seg_t *g) {
@@ -116,11 +179,23 @@ static int seg_after(pm *m, seg_t *g) {
   /* a miss: fright ends, the count resets, or an energizer (+50) is eaten while still blue, with < 4 eaten */
   if (g->last_d0 < 4 && ((g->last_a6 && (!a6 || ds == 50)) || d0 < g->last_d0)) g->gmiss = 1;
   g->last_a6 = a6; g->last_d0 = d0;
+  if (m->trace && m->trace_n < m->trace_cap) { /* pm_trace: clock, Pac-Man x y, each ghost x y (-1 -1: blue or eyes) */
+    int16_t *t = m->trace + TRACEW * m->trace_n++;
+    t[0] = RD(0x4DC2) | RD(0x4DC3) << 8; t[1] = RD(0x4D09); t[2] = RD(0x4D08);
+    for (int k = 0; k < 4; k++) {
+      int off = RD(0x4DA7 + k) || RD(0x4DAC + k);
+      t[3 + 2 * k] = off ? -1 : RD(0x4D01 + k * 2); t[4 + 2 * k] = off ? -1 : RD(0x4D00 + k * 2);
+    }
+  }
   if (RD(0x4DA5) != 0) return ST_DEAD;
   /* the level also ends on an energizer as the last dot (+50), before the ghosts turn blue */
   if (RD(0x4E0E) >= 244) { if ((a6 && d0 < 4) || ds == 50) g->gmiss = 1; return ST_CLEAR; }
   int md = ghost_min_dist(m);
   if (md < g->mind) g->mind = md;
+  md = ghost_dist_by(m, 0);
+  if (md < g->mindh) g->mindh = md;
+  int sq = squeeze(m, g->pd);
+  if (sq < g->sq) g->sq = sq;
   int tc = pac_c(m), tr = pac_r(m);
   if (tc == g->mc && tr == g->mr) g->entered = 1;
   else if (g->entered) return RD(0x4D30) == g->want ? ST_OK : ST_MISS;
@@ -138,13 +213,17 @@ static int fruits_gone(pm *m) {
   return n;
 }
 
-/* seg reply fields: st fr mc mr mind dots tc tr win fruits lead gone ghosts gmiss */
-#define SEGN 14
+/* seg reply fields: st fr mc mr mind dots tc tr win fruits lead gone ghosts gmiss sq bd mindh bf spread
+   (bd: the closest blue ghost at the end, px; mindh: mind over ghosts that aren't blue; bf: the farthest blue
+   ghost at the end, px, 0 = none; spread: the farthest ghost not eyes at the end, px) */
+#define SEGN 19
 static void seg_out(pm *m, seg_t *g, int st, int32_t *o) {
   o[0] = st; o[1] = g->n; o[2] = g->mc; o[3] = g->mr; o[4] = g->mind; o[5] = RD(0x4E0E);
   o[6] = pac_c(m); o[7] = pac_r(m); o[8] = g->win == NONE ? 0 : g->win; o[9] = g->fruits;
   o[10] = g->lead_at == NONE ? 0 : g->n - g->lead_at; o[11] = fruits_gone(m);
-  o[12] = g->ghosts; o[13] = g->gmiss;
+  o[12] = g->ghosts; o[13] = g->gmiss; o[14] = g->sq;
+  o[15] = ghost_dist_by(m, 1); o[16] = g->mindh; o[17] = ghost_far_blue(m);
+  o[18] = ghost_spread(m);
 }
 
 /* run until the segment ends; with fork, return ST_NONE when the press is triggered but not made */

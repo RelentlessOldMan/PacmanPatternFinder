@@ -8,6 +8,7 @@ File saves go to state/emu/<name>.sta (raw pacemu states; MAME's go to state/pac
 import os
 import sys
 import ctypes
+import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -15,7 +16,7 @@ sys.path.insert(0, str(HERE.parent / "emu"))
 import emu  # noqa: E402
 
 D = emu._dll
-SEGN = 14  # seg reply fields (emu/seg.h)
+SEGN = 19  # seg reply fields (emu/seg.h)
 D.pm_seg.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 6 + [ctypes.POINTER(ctypes.c_int32 * SEGN)]
 D.pm_segb.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
@@ -28,6 +29,35 @@ D.pm_mark.argtypes = [ctypes.c_void_p]
 D.pm_rom.argtypes = [ctypes.c_void_p]
 D.pm_rom.restype = ctypes.POINTER(ctypes.c_uint8)
 D.pm_set_maze.argtypes = [ctypes.c_char_p]
+D.pm_trace.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+D.pm_trace_n.argtypes = [ctypes.c_void_p]
+TRACEW, TRACECAP = 11, 4000  # seg.h pm_trace: clock, Pac-Man x y, 4 ghosts x y (-1: blue or eyes)
+
+
+def cross_ghost(traces, w):
+    """"trace check": the closest any ghost of any traced game comes to Pac-Man of any traced game (px, |dx|+|dy|,
+    x across the tunnel), comparing frames whose scatter/chase clocks (0x4DC2) are within w of each other: where
+    each lateness case's ghosts go, Pac-Man in every other case must stay clear of. Returns (px, clock)."""
+    import numpy as np
+    if not traces:
+        return 999, -1
+    a = np.concatenate(traces)
+    P = np.unique(a[:, :3], axis=0)
+    G = np.unique(np.concatenate([a[:, [0, 3 + 2 * k, 4 + 2 * k]] for k in range(4)]), axis=0)
+    G = G[G[:, 1] >= 0]
+    if not len(G):
+        return 999, -1
+    best, at = 999, -1
+    for i in range(0, len(P), 256):
+        p = P[i:i + 256]
+        dt = np.abs(p[:, None, 0] - G[None, :, 0])
+        dx = np.abs(p[:, None, 1] - G[None, :, 1]) % 256
+        d = np.minimum(dx, 256 - dx) + np.abs(p[:, None, 2] - G[None, :, 2])
+        d = np.where(dt <= w, d, 999)
+        j = np.unravel_index(np.argmin(d), d.shape)
+        if d[j] < best:
+            best, at = int(d[j]), int(p[j[0], 0])
+    return best, at
 
 LETTER = {"R": 0, "D": 1, "L": 2, "U": 3}
 ST = ["none", "ok", "clear", "dead", "miss", "stuck", "timeout", "nonode"]
@@ -55,6 +85,8 @@ class Server:
         D.pm_set_idle(self.h, 1 if idle else 0)
         self.slots = {}
         self.frame = 0
+        self.traces = None  # "trace on": every seg's frames (see cross_ghost)
+        self.tbuf = (ctypes.c_int16 * (TRACEW * TRACECAP))()
         self.wait(2)  # lib.lua: the first notifier starts the script, which waits a frame before "ready"
         if os.environ.get("PACMAN_NOGHOSTS"):
             # 0x1763 LD A,B (the ghost on Pac-Man's tile, 0 = none) -> XOR A: no ghost ever touches him.
@@ -90,6 +122,7 @@ class Server:
         self.m.load(state)
         self.joy(held)
         D.pm_mark(self.h)  # the next seg's ghost count starts at the loaded state
+        self.mark = (self.rd(0x4DA6), self.rd(0x4DD0))  # (the same for reverse, which counts in Python)
         self.wait(1)
 
     def rd(self, a):
@@ -98,13 +131,62 @@ class Server:
     def tile(self):
         return 59 - self.rd(0x4D3A), self.rd(0x4D39) - 33
 
-    def gdist(self):
-        """Closest ghost to Pac-Man in pixels (|dx| + |dy|), like seg.h ghost_min_dist."""
+    def gdist(self, blue=None):
+        """Closest ghost to Pac-Man in pixels (|dx| + |dy|), like seg.h ghost_min_dist; blue=1 / 0: only blue ghosts /
+        only ones that aren't blue or eyes (seg.h ghost_dist_by); 999 = none."""
         x, y = self.rd(0x4D09), self.rd(0x4D08)
-        return min(abs(self.rd(0x4D01 + g * 2) - x) + abs(self.rd(0x4D00 + g * 2) - y) for g in range(4))
+        return min([abs(self.rd(0x4D01 + g * 2) - x) + abs(self.rd(0x4D00 + g * 2) - y) for g in range(4)
+                    if blue is None or ((self.rd(0x4DA7 + g) != 0) == blue and (blue or not self.rd(0x4DAC + g)))]
+                   or [999])
+
+    def gfar(self):
+        """The farthest blue ghost (not eyes) from Pac-Man, px, like seg.h ghost_far_blue; 0 = none."""
+        x, y = self.rd(0x4D09), self.rd(0x4D08)
+        return max([abs(self.rd(0x4D01 + g * 2) - x) + abs(self.rd(0x4D00 + g * 2) - y) for g in range(4)
+                    if self.rd(0x4DA7 + g) and not self.rd(0x4DAC + g)] or [0])
 
     def dots(self):
         return self.rd(0x4E0E)
+
+    def blue_state(self):
+        """[blue frames left, Pac-Man's tile, level, tiles of the ghosts that are blue (not eyes)]. The fright
+        counter (0x4DCB, 16-bit) drops 2 a frame and stands still through a ghost-eat freeze, so /2 is the
+        moving frames left; 0 when no ghost is blue."""
+        if not self.rd(0x4DA6):
+            return [0, self.tile(), self.rd(0x4E13) + 1, []]
+        b = (self.rd(0x4DCB) | self.rd(0x4DCC) << 8) // 2
+        gs = [(59 - self.rd(0x4D32 + 2 * g), self.rd(0x4D31 + 2 * g) - 33) for g in range(4)
+              if self.rd(0x4DA7 + g) and not self.rd(0x4DAC + g)]
+        return [b, self.tile(), self.rd(0x4E13) + 1, gs]
+
+    def pill_probe(self, held, maxd, targets):
+        """--pill-probe: from the live state, for each energizer tile in targets within maxd tiles, steer Pac-Man
+        the shortest way to it and eat it, then report [target, status, frames to eat, blue_state()]; the live
+        state is put back after each. status: ate / dead / far / none (got there, nothing blue) / timeout."""
+        import maze
+        st0, f0 = self.m.save(), self.frame
+        out = []
+        for t in targets:
+            dist = maze._DIST.setdefault(t, maze._bfs_all(t))
+            p0 = self.tile()
+            if dist.get(p0, 99) > maxd:
+                out.append([t, "far", 0, None]); continue
+            st, n = "timeout", 0
+            while n < 12 * maxd + 30:
+                c = self.tile()
+                dc = dist.get(c, 99)
+                opts = [d for d in "RDLU" if dist.get(maze.step(*c, d), 99) < dc]
+                self.joy(opts[0] if opts else self.held())
+                self.wait(1); n += 1
+                if self.rd(0x4DA5):
+                    st = "dead"; break
+                if self.rd(0x4DA6):
+                    st = "ate"; break
+                if self.tile() == t and n > 2 and not opts:
+                    st = "none"; break
+            out.append([t, st, n, self.blue_state() if st == "ate" else None])
+            self.m.load(st0); self.joy(held); self.frame = f0
+        return out
 
     def tap(self, in0=0xFF, in1=0xFF, frames=5):
         D.pm_buttons(self.h, in0, in1); self.wait(frames)
@@ -121,13 +203,31 @@ class Server:
     def handle(self, line):
         p = line.split()
         cmd, a, b, c = (p + ["", "", "", ""])[:4]
+        rest = p[4:]
+        if cmd in ("seg", "segb"):
+            self.mark = None  # (seg.h takes pm_mark's copy)
         if cmd == "seg":
             o = (ctypes.c_int32 * SEGN)()
             lag = int(p[3]) if len(p) > 3 else 0
             nxt, nd = (LETTER[p[4][0]], int(p[4][1:] or 0)) if len(p) > 4 and p[4] else (-1, 0)
+            if self.traces is not None:
+                D.pm_trace(self.h, self.tbuf, TRACECAP)
             D.pm_seg(self.h, LETTER[a], b == "E", 0 if b == "E" else int(b), lag, nxt, nd, ctypes.byref(o))
             self.frame += o[1]
+            if self.traces is not None:
+                import numpy as np
+                n = D.pm_trace_n(self.h); D.pm_trace(self.h, None, 0)
+                self.traces.append(np.frombuffer(self.tbuf, dtype=np.int16, count=TRACEW * n).reshape(n, TRACEW).astype(np.int32))
             return self.seg_reply(o)
+        if cmd == "trace":  # "trace on": keep every seg's frames; "trace check W": cross_ghost over them, then off
+            if a == "on":
+                self.traces = []; return "ok"
+            d, at = cross_ghost(self.traces or [], int(b or 0)); self.traces = None
+            return f"ok {d} {at}"
+        if cmd == "pblue":
+            return "ok " + json.dumps(self.blue_state())
+        if cmd == "pprobe":
+            return "ok " + json.dumps(self.pill_probe(a or None, int(b), [tuple(map(int, t.split(","))) for t in p[3:]]))
         if cmd == "hash":
             return f"ok {D.pm_hash(self.h)} f={self.frame}"
         if cmd == "msave":
@@ -198,6 +298,10 @@ class Server:
             return "ok " + "".join(f"{self.rd(x):02x}" for x in range(int(a, 16), int(a, 16) + int(b)))
         if cmd == "dump":
             return "ok " + "".join(f"{self.rd(x):02x}" for x in range(0x4C00, 0x4FF0))
+        if cmd == "poke":  # poke ADDR HEXBYTES: write RAM (hex address), e.g. to shift a timer
+            for i, v in enumerate(bytes.fromhex(b)):
+                self.m.poke(int(a, 16) + i, v)
+            return "ok"
         if cmd == "peek":
             tc, tr = self.tile()
             return (f"ok f={self.frame} tile={tc},{tr} dir={self.rd(0x4D30)} dots={self.dots()} "
@@ -205,14 +309,21 @@ class Server:
         if cmd == "reverse":  # reply mind= the closest ghost (pixels, like seg's mind) on the way, fruits= eaten
             n = 0
             tc, tr = self.tile()
-            mind, fruits, last = self.gdist(), 0, self.score()
+            mind, mindh, fruits, last = self.gdist(), self.gdist(0), 0, self.score()
+            ghosts, gmiss, (a6_0, d0_0) = 0, 0, getattr(self, "mark", None) or (self.rd(0x4DA6), self.rd(0x4DD0))
+            self.mark = None
 
-            def frame():
-                nonlocal mind, fruits, last
-                self.wait(1); mind = min(mind, self.gdist())
-                sc = self.score()
-                fruits += sc - last in (100, 300, 500, 700, 1000, 2000, 3000, 5000)
+            def frame():  # ghosts/gmiss: seg.h's seg_after rule, so --all-ghosts sees reverse moves too
+                nonlocal mind, mindh, fruits, last, ghosts, gmiss, a6_0, d0_0
+                self.wait(1); mind = min(mind, self.gdist()); mindh = min(mindh, self.gdist(0))
+                sc = self.score(); ds = sc - last
+                fruits += ds in (100, 300, 500, 700, 1000, 2000, 3000, 5000)
                 last = sc
+                a6, d0 = self.rd(0x4DA6), self.rd(0x4DD0)
+                if d0 > d0_0: ghosts += d0 - d0_0
+                if d0_0 < 4 and ((a6_0 and (not a6 or ds == 50)) or d0 < d0_0): gmiss = 1
+                if self.dots() >= 244 and ((a6 and d0 < 4) or ds == 50): gmiss = 1
+                a6_0, d0_0 = a6, d0
             while (tc, tr) != (int(b), int(c)):
                 frame(); n += 1; tc, tr = self.tile()
                 if self.rd(0x4DA5) or n > 600:
@@ -221,14 +332,19 @@ class Server:
                 return "dead"
             if n > 600:
                 return "timeout"
+            for _ in range(int(rest[0]) if rest else 0):  # optional lag: the push comes k frames late
+                frame()
+                if self.rd(0x4DA5):
+                    return "dead"
             self.joy(a); n = 0
-            while self.rd(0x4D30) != LETTER[a] and n < 10:
+            while self.rd(0x4D30) != LETTER[a] and n < 130:  # (a ghost-eat freeze holds Pac-Man ~60 fr)
                 frame(); n += 1
             if self.rd(0x4DA5):
                 return "dead"
             tc, tr = self.tile()
             gone = (self.rd(0x4E0C) != 0) + (self.rd(0x4E0D) != 0) - (self.rd(0x4DD2) != 0 or self.rd(0x4DD3) != 0)
-            return f"ok f={self.frame} tile={tc},{tr} dots={self.dots()} mind={mind} fruits={fruits} gone={gone}"
+            return (f"ok f={self.frame} tile={tc},{tr} dots={self.dots()} mind={mind} fruits={fruits} gone={gone} "
+                    f"ghosts={ghosts} gmiss={gmiss} bd={self.gdist(1)} mindh={mindh} bf={self.gfar()}")
         return "err " + line
 
 
